@@ -1,0 +1,48 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Update Claude in Termux only over working Wi-Fi. Resumes after interruptions, checks Anthropic's checksum.
+#   claude-update-wifi          one try now
+#   claude-update-wifi wait     keep checking every 5 minutes (up to 12 hours) until updated
+#   claude-update-wifi route    show which connection internet traffic uses
+V="$HOME/.local/share/claude/versions"; W="$HOME/.cache/claude-update"; L="$W/log"
+mkdir -p "$W"; umask 077
+say(){ echo "$(date '+%d %b %H:%M') $*" | tee -a "$L"; }
+route(){ python - <<'P'
+import socket, subprocess, re
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("8.8.8.8", 53)); ip = s.getsockname()[0]
+except OSError:
+    print("none"); raise SystemExit
+out = subprocess.run(["ifconfig"], capture_output=True, text=True).stdout
+for b in re.split(r"\n(?=\S)", out):
+    if re.search(r"inet (addr:)?%s\b" % re.escape(ip), b): print(b.split(":")[0].split()[0]); break
+else: print("unknown")
+P
+}
+wifi(){ case "$(route)" in wlan*) return 0 ;; esac; return 1; }
+once(){
+  wifi || return 2
+  R=https://downloads.claude.ai/claude-code-releases
+  N=$(curl -fsS -m 15 https://registry.npmjs.org/@anthropic-ai/claude-code/latest | jq -r .version)
+  [[ "$N" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 2
+  if [ -s "$V/$N" ] || grep -qxF "$N" "$V/.blocklist" 2>/dev/null; then say "nothing to do, newest is $N"; return 0; fi
+  M=$(curl -fsS -m 15 "$R/$N/manifest.json" | jq -c '.platforms["linux-arm64"]') || return 2
+  sum=$(jq -r .checksum <<<"$M"); size=$(jq -r .size <<<"$M")
+  [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || return 2
+  [ "$(df -k "$HOME" | awk 'NR==2{print $4}')" -gt $(( size/1024*2 + 500000 )) ] || { say "not enough free space"; return 1; }
+  F="$W/$N.part"; find "$W" -name '*.part' ! -name "$N.part" -delete
+  say "downloading $N ($((size/1048576)) MB)"
+  curl -fsS -C - --speed-limit 1000 --speed-time 30 -o "$F" "$R/$N/linux-arm64/claude" & c=$!
+  while kill -0 $c 2>/dev/null; do sleep 3; wifi || { kill $c; say "Wi-Fi lost, will resume later"; wait $c 2>/dev/null; return 2; }; done
+  wait $c || { [ "$(stat -c %s "$F" 2>/dev/null)" = "$size" ] || { say "interrupted at $(( $(stat -c %s "$F" 2>/dev/null || echo 0)/1048576 )) MB"; return 2; }; }
+  [ "$(sha256sum "$F" | cut -d' ' -f1)" = "$sum" ] || { say "checksum mismatch, starting over"; rm -f "$F"; return 2; }
+  chmod 700 "$F"; mv "$F" "$V/$N"; touch "$V/.last-update-check"
+  # The normal launcher adapts the new version to Termux, test-runs it, and falls back to the old one if it fails.
+  "$PREFIX/bin/claude" --version >/dev/null 2>&1
+  say "installed $N, in use: $(cat "$V/.verified")"
+}
+case "${1:-}" in
+  route) route; exit ;;
+  wait) exec 9>"$W/lock"; flock -n 9 || exit 0
+        for i in $(seq 144); do once 9>&-; [ $? = 2 ] || exit 0; sleep 300; done ;;
+  *) once; r=$?; [ $r = 2 ] && say "no usable Wi-Fi or download not finished (traffic uses: $(route))"; exit $r ;;
+esac

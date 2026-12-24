@@ -1,0 +1,31 @@
+#!/bin/sh
+# Start the phone-only doors into AndCode (safe to run again; it skips what already runs):
+#   SSH 127.0.0.1:8024, keys only       browser terminal 127.0.0.1:7681/<secret>/
+# They stop when the AndCode chat or terminal that started them closes.
+#   andchat-server restart   move them to this terminal (open connections drop, reconnect with andchat)
+C=/root/.config/andchat
+up() { nc -z -w 2 127.0.0.1 "$1" >/dev/null 2>&1; }
+run() { log=$1; shift
+  setsid env -i HOME=/root USER=root SHELL=/bin/bash TMPDIR=/tmp LANG=C.UTF-8 \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@" >"$C/$log" 2>&1 </dev/null & }
+if [ "${1:-}" = restart ]; then
+  pkill -f '^dropbear .*-p 127.0.0.1:8024'; pkill -f '^ttyd -i 127.0.0.1 -p 7681'; sleep 1
+fi
+start() {
+  up 8024 || run ssh.log dropbear -F -E -s -j -k -p 127.0.0.1:8024 -r /etc/dropbear/dropbear_ed25519_host_key
+  up 7681 || run web.log ttyd -i 127.0.0.1 -p 7681 -b "/$(cat $C/web-secret)" -O -W -t fontSize=13 -t disableLeaveAlert=true /usr/local/bin/andchat
+}
+# watch PID: used by the SessionStart hook. Keeps both doors open for as long as Claude process PID lives,
+# because a server started by another chat stops when that chat closes.
+if [ "${1:-}" = watch ]; then
+  while kill -0 "$2" 2>/dev/null; do start; sleep 15; done; exit 0
+fi
+if [ "${1:-}" = quiet ]; then
+  pid=${CLAUDE_PID:-$PPID}
+  pgrep -f "andchat-server watch $pid\$" >/dev/null || setsid "$0" watch "$pid" >/dev/null 2>&1 </dev/null &
+  exit 0
+fi
+start
+for i in 1 2 3 4 5 6; do sleep 1; up 8024 && up 7681 && break; done
+up 8024 && echo "SSH: on (127.0.0.1:8024)" || echo "SSH: off, see $C/ssh.log"
+up 7681 && echo "Browser: http://127.0.0.1:7681/$(cat $C/web-secret)/" || echo "Browser: off, see $C/web.log"

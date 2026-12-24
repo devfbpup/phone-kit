@@ -1,0 +1,29 @@
+#!/bin/bash
+# Open an AndCode Claude chat full screen, in tmux, so several terminals can show the same live chat.
+#   andchat            the main chat (set with: andchat main ID; otherwise the newest)
+#   andchat ID         another chat        andchat newest   the newest chat
+#   andchat main ID    change the main chat
+#   andchat list       recent chats        andchat web      browser address
+#   andchat addkey 'ssh-ed25519 AAAA...'   let another SSH app in
+C=/root/.config/andchat; P=/root/.claude/projects/-workspace
+ids() { ls -t "$P"/*.jsonl 2>/dev/null; }
+case "${1:-}" in
+  list) ids | head -15 | while read -r f; do echo "$(date -r "$f" '+%d %b %H:%M')  $(basename "$f" .jsonl)"; done; exit;;
+  web) echo "http://127.0.0.1:7681/$(cat $C/web-secret)/"; exit;;
+  addkey) printf '%s\n' "${2:-}" | ssh-keygen -l -f - || { echo "That is not a public key."; exit 1; }
+    umask 077; mkdir -p /root/.ssh; printf '%s\n' "$2" >> /root/.ssh/authorized_keys; echo "Added."; exit;;
+  main) [ -f "$P/${2:-}.jsonl" ] || { echo "No such chat: ${2:-}"; exit 1; }; echo "$2" > $C/chat-id; echo "Main chat: $2"; exit;;
+  newest) ID=$(basename "$(ids | head -1)" .jsonl);;
+  "") ID=$(cat $C/chat-id 2>/dev/null || basename "$(ids | head -1)" .jsonl);;
+  *) ID=$1;;
+esac
+[[ $ID =~ ^[0-9a-f-]{36}$ && -f "$P/$ID.jsonl" ]] || { echo "No such chat: $ID (try: andchat list)"; exit 1; }
+# Same settings AndCode gives Claude. The approval wait is longer because you answer in the terminal.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export USE_BUILTIN_RIPGREP=0 LANG=C.UTF-8
+export CLAUDE_CODE_DISABLE_AUTOUPDATER=1 CLAUDE_CODE_NO_FLICKER=1 ANDCODE_PERMISSION_TIMEOUT_SEC=3500
+export JAVA_HOME=/usr/lib/jvm/java-17-openjdk SHELL=/bin/bash
+[ -n "${TERM:-}" ] && [ "$TERM" != dumb ] || export TERM=xterm-256color
+unset TMUX
+cd /workspace || exit 1
+exec tmux -u new-session -A -s "chat-${ID:0:8}" "claude --resume $ID $ANDCHAT_TEST"

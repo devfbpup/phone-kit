@@ -1,0 +1,11 @@
+#!/bin/sh
+# Open the newest Claude chat of this folder in the terminal (default folder: /workspace).
+#   mychat           open the newest chat        mychat list      show recent chats
+#   mychat ID        open a certain chat
+D="$PWD"; [ "$D" = /root ] && D=/workspace
+cd "$D" || exit 1
+P="$HOME/.claude/projects/$(printf %s "$D" | sed 's/[^A-Za-z0-9]/-/g')"
+if [ "${1:-}" = list ]; then ls -t "$P"/*.jsonl 2>/dev/null | head -15 | while read -r f; do echo "$(date -r "$f" '+%d %b %H:%M')  $(basename "$f" .jsonl)"; done; exit; fi
+ID=${1:-$(ls -t "$P"/*.jsonl 2>/dev/null | head -1 | sed 's#.*/##; s/\.jsonl$//')}
+[ -n "$ID" ] || { echo "No Claude chat found for $D"; exit 1; }
+exec claude --resume "$ID"

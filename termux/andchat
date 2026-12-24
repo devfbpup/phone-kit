@@ -1,0 +1,6 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# andchat: open the AndCode Claude chat here. Options are passed on (andchat list, andchat newest, andchat ID).
+S="ssh -i $HOME/.ssh/andchat_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=20 -o UserKnownHostsFile=$HOME/.ssh/andchat_known_hosts -p 8024"
+if ! (exec 3<>/dev/tcp/127.0.0.1/8024) 2>/dev/null; then
+  echo "AndCode is not answering. Open AndCode > Tools > Terminal, run: andchat-server"; echo "Then type andchat here again."; exit 1; fi
+exec $S -t root@127.0.0.1 "/usr/local/bin/andchat $(printf '%q ' "$@")"

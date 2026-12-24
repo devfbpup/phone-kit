@@ -1,0 +1,7 @@
+*.key
+*_ed25519
+*.pem
+web-secret
+.credentials.json
+*.jsonl
+*.apk

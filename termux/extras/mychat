@@ -1,0 +1,14 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# mychat: open Claude and carry on the last chat.  mychat new: start a fresh one.
+# It runs in tmux, so closing the Termux window does not stop it.
+cd "$HOME/workspace" || exit 1
+if [ "${1:-}" != new ] && tmux has-session -t claude 2>/dev/null; then exec tmux attach -t claude; fi
+# The claude launcher silently downloads the newest version (300+ MB) when its last check is over a day old.
+# Skip that here; claude-update-wifi waits in the background and updates only over Wi-Fi.
+touch "$HOME/.local/share/claude/versions/.last-update-check"
+(setsid claude-update-wifi wait >/dev/null 2>&1 </dev/null &)
+P="$HOME/.claude/projects/$(printf %s "$PWD" | sed 's/[^A-Za-z0-9]/-/g')"
+run=claude
+if [ "${1:-}" != new ] && ls "$P"/*.jsonl >/dev/null 2>&1; then run='claude --continue'; fi
+name=claude; [ "${1:-}" = new ] && name="claude-$(date +%H%M%S)"
+exec tmux new-session -s "$name" "$run"
