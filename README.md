@@ -1,6 +1,9 @@
 # Phone kit
 
-All your AndCode chats (Claude, Codex, OpenCode) live and full screen in Termux, or in any other SSH app on the same phone.
+All your AndCode chats (Claude, Codex, OpenCode) full screen in Termux, or in any other SSH app on the same phone.
+
+**Claude chats are one chat everywhere.** AndCode's chat screen, Termux, a browser: all of them show the same chat live, and it
+does not matter where you write. One Claude answers, and it knows everything.
 
 ## Set up a phone
 You need [AndCode](https://github.com/yuga-hashimoto/and-code) with an agent signed in, and
@@ -35,15 +38,29 @@ the other answer closes Claude.
 
 - **Back to the list:** tap **‹ Chats** at the top, or press Ctrl+Q. The chat keeps running.
 - **Keyboard:** use the keyboard button in Termux's bottom row. Tapping the chat does not open it.
-- **A chat that is also open in AndCode:** choose **Continue here**. That closes it there and nothing is lost. While it is
-  working, andchat does not close it and lets you watch it live.
-- **AndCode's own chat screen** does not show what you write in Termux in a chat that it already has, but the agent
-  remembers it. Claude chats that you started in Termux can be added to AndCode: turn on *Settings > Agents > Claude Code >
-  Import terminal sessions*, then use *Import from terminal* in the side menu.
+- **In a Claude chat:** type at the bottom and press Enter. Ctrl+J starts a new line, Esc twice stops Claude. It is fine to
+  write while Claude is working, and to switch between AndCode and the terminal at any moment.
+- **Claude Code's own screen**, with all of its menus: press Ctrl+F in a Claude chat. AndCode keeps showing what happens.
+  `/exit` goes back. New chats that you start in the terminal begin with this screen.
 - **AndCode's Terminal button** shows the chat used last, live. Ctrl+C goes to the command line.
 
+### What to expect in AndCode's chat screen
+- What you typed in the terminal has the line **You, in the terminal**, because AndCode has no way to show it as yours.
+- After you press Stop there, or restart AndCode, that screen gets nothing from the terminal until you write in it. Then it
+  first shows what it missed.
+- After you stop Claude in the terminal, that screen says `error_during_execution` until you write in it. Nothing is broken.
+- A question that you answered in the terminal can stay on that screen. It is answered; ignore it.
+- A Claude chat that you started in the terminal is not in AndCode's list by itself. Turn on *Settings > Agents > Claude Code >
+  Import terminal sessions*, then use *Import from terminal* in the side menu.
+
+Codex and OpenCode chats are not shared like this: the terminal opens them on its own, and AndCode's screen does not show what
+you write there.
+
 ## Other apps
-- **Another SSH app, like Moshi:** host `127.0.0.1`, port `8024`, user `root`, with a key. Copy the app's *public* key and
+- **Another app with its own Linux terminal, like Horus:** it works like Termux. Run `sh /workspace/phone-kit/andcode/setup.sh`
+  again, paste the line in that terminal instead, then type `andchat` there. It opens your AndCode chats; the chats of that
+  app itself stay in that app.
+- **An SSH app, like Moshi:** host `127.0.0.1`, port `8024`, user `root`, with a key. Copy the app's *public* key and
   type `andchat addkey 'ssh-ed25519 AAAA...'` in AndCode's terminal. After connecting, type `andchat`.
 - **A browser on this phone:** `andchat web` shows the address. Keep it private: it opens your chats without a password.
 

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Claude runs this when a chat starts (start) and for every message (prompt). There is only something to do in a Claude
+# process of AndCode, when the same chat is or was used in a terminal too. In all other cases it ends here at once.
+[ -n "${ANDCODE_ANDROID_SESSION_ID:-}" ] || exit 0
+in=$(cat); id=${in#*\"session_id\":\"}; id=${id%%\"*}
+case $id in ''|*[!0-9a-f-]*) exit 0;; esac
+if [ ! -S "${ANDCHAT_RUN:-/run/andchat}/${id%-????-????-????????????}" ]; then  # the tab of this chat (andchat-room) listens there
+  [ "$1" = start ] || exit 0
+  file=${in#*\"transcript_path\":\"}; file=${file%%\"*}
+  [ -e "${HOME:-/root}/.config/andchat/missed/$id" ] || tail -c 300000 "$file" 2>/dev/null | grep -q '"entrypoint":"cli"' || exit 0
+fi
+printf %s "$in" | "${0%-hook}-room" hook "$1" || exit 1  # never 2: with that, Claude Code would hold back your message

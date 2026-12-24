@@ -13,7 +13,9 @@
   andchat addkey KEY    let another SSH app in
   andchat update        get the newest version
 
+Claude chats are one chat everywhere: write here or in AndCode's chat screen, both show everything live.
 In a chat: tap "‹ Chats" at the top or press Ctrl+Q to come back to the list. The chat keeps running.
+In a Claude chat: Ctrl+J starts a new line, Esc twice stops Claude, Ctrl+F opens Claude Code's own screen (/exit goes back).
 In the list: Enter opens, Tab shows or hides the preview, Ctrl+X closes a chat, Esc goes back.
 """
 import collections, errno, glob, json, os, re, select, shlex, signal, subprocess, sys, time
@@ -212,24 +214,46 @@ def stat(pid):
         return [] if s[0] == 'Z' else s
     except OSError: return []
 
+def status_file(f):
+    """What a Claude process says about itself."""
+    for _ in range(30):
+        with open(f) as h:
+            try: return json.load(h)
+            except ValueError:
+                if time.time() - os.fstat(h.fileno()).st_mtime > 2: raise
+        time.sleep(0.02)  # it is being written right now
+    return {}
+
+def processes():
+    """The running Claude processes. Claude keeps one file for each."""
+    for f in glob.glob(CLAUDE + '/sessions/*.json'):
+        try:
+            p = status_file(f)
+            s = stat(int(p['pid']))
+            if s and p['sessionId'] and str(p.get('procStart', s[19])) == s[19]: yield p
+        except (OSError, ValueError, KeyError, TypeError): pass
+
+def by_app(p):
+    """True for a Claude process that AndCode itself started for this chat. (Programs that Claude starts inherit the name too.)"""
+    try:
+        with open(f"/proc/{p['pid']}/environ", 'rb') as h: i = re.search(rb'(?:^|\0)ANDCODE_ANDROID_SESSION_ID=([^\0]*)', h.read())
+    except OSError: return False
+    return bool(i) and (i[1].decode() == p['sessionId'] or stat(p['pid'])[1:2] == [tracer(p['pid'])])
+
 class Now:
     """tabs: tmux sessions. claude: running Claude processes by chat ID; 'tab' is empty for one that is not in tmux."""
     def __init__(self):
         self.tabs, self.claude = set(tmux('list-sessions', '-F', '#{session_name}').stdout.split('\n')) - {''}, {}
-        for f in glob.glob(CLAUDE + '/sessions/*.json'):  # Claude keeps one such file per running process
-            try:
-                with open(f) as h: p = json.load(h)
-                s, i, tab = stat(int(p['pid'])), p['sessionId'], (p.get('tmux') or '').split(':')[0]
-            except (OSError, ValueError, KeyError, TypeError): continue
-            if not s or str(p.get('procStart', s[19])) != s[19]: continue
+        for p in processes():
+            i, tab = p['sessionId'], (p.get('tmux') or '').split(':')[0]
             want = tab_name('claude', i)
             if tab in self.tabs and tab != want and re.fullmatch('chat-[0-9a-f]{8}', tab) and want not in self.tabs:
                 tmux('rename-session', '-t', '=' + tab, want)  # /clear or /resume put another chat in this tab
                 self.tabs ^= {tab, want}
                 tab = want
-            p['tab'] = tab if tab in self.tabs else ''
-            if p['tab'] or not self.claude.get(i, {}).get('tab'): self.claude[i] = p
-            if p.get('entrypoint') == 'sdk-cli': self.claude[i].setdefault('app', p)
+            p['tab'], p['app'] = tab if tab in self.tabs else '', by_app(p)
+            old = self.claude.get(i)
+            if not old or p['tab'] or not old['tab'] and old.get('status') == 'idle': self.claude[i] = p  # of two, the one that is at work
 
 LOOKED = []
 def now():
@@ -242,7 +266,7 @@ def state(c):
     p = now().claude.get(c.id)
     if not p: return (GREEN, 'open') if tab_name(c.tool, c.id) in now().tabs else ('', '')
     color, word = {'busy': (YELLOW, 'working'), 'waiting': (PINK, 'needs you')}.get(p.get('status'), (GREEN, 'open'))
-    return color, word + ('' if p['tab'] else ' in AndCode' if p.get('entrypoint') == 'sdk-cli' else ' in another terminal')
+    return color, word + (' in AndCode' if p['app'] else '' if p['tab'] or tab_name('claude', c.id) in now().tabs else ' in another terminal')
 
 def folder(c):
     return '' if c.cwd == START else c.cwd.removeprefix(START + '/')
@@ -398,44 +422,6 @@ def tracer(pid):
         with open(f'/proc/{pid}/status') as h: return re.search(r'TracerPid:\s*(\d+)', h.read())[1]
     except OSError: return '0'
 
-def carries_us(p):
-    """AndCode runs each chat in its own PRoot, which ends with the chat. True when this connection runs in there too."""
-    pids = [os.getpid(), tmux('display-message', '-p', '#{pid}').stdout.strip()]
-    for door in ('ssh', 'web'):
-        try:
-            with open(f'{CONF}/{door}.pid') as h: pids += h.read().split()[:1]
-        except OSError: pass
-    return tracer(p['pid']) in {tracer(x) for x in pids if x} - {'0'}
-
-def runs_command(p):
-    """A command that Claude left running in the background would end together with it."""
-    for d in glob.glob('/proc/[0-9]*'):
-        try:
-            if stat(d[6:])[1:2] == [str(p['pid'])]:
-                with open(d + '/cmdline', 'rb') as h:
-                    if b'shell-snapshots' in h.read(): return True
-        except OSError: pass
-    return False
-
-def settle(p):
-    """The chat is open somewhere else too, and two copies do not see each other's messages: close, copy, live or None."""
-    place = "AndCode's chat screen" if p.get('entrypoint') == 'sdk-cli' else 'another terminal'
-    watch = ('live', 'Only watch it live', '')
-    copy = ('copy', 'Open it here as well', "Then write in one place only: the two do not see each other's new messages.")
-    if p.get('status') != 'idle' or runs_command(p): return ask(f'This chat is working in {place} right now.', watch, copy)
-    if carries_us(p): return ask(f'This chat is open in {place}. It also carries this connection, so it cannot be closed there.', copy, watch)
-    return ask(f'This chat is also open in {place}.', ('close', 'Continue here', 'Closes it there. Nothing is lost: if you write there again later, it knows what was said here.'), watch)
-
-def behind(c, p):
-    """True when AndCode's chat screen wrote in this chat after our copy of it (process p) was started."""
-    for l in backwards(c.file) if c.file else ():
-        if b'"entrypoint"' not in l or not SPOKEN.search(l): continue
-        try: d = json.loads(l)
-        except ValueError: continue
-        if d.get('type') in ('user', 'assistant') and d.get('entrypoint'):
-            return d['entrypoint'] == 'sdk-cli' and d.get('timestamp', '') > time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(p.get('startedAt', 0) / 1000))
-    return False
-
 def end(p):
     """Close a Claude process politely. Everything said is already saved."""
     try: os.kill(p['pid'], signal.SIGTERM)
@@ -449,9 +435,9 @@ def close(c):
     """Close a chat that is open here. It stays saved."""
     p = now().claude.get(c.id, {})
     tab = p.get('tab') or tab_name(c.tool, c.id)
-    if tab not in now().tabs: return
+    if tab not in now().tabs or tmux('show-options', '-qv', '-t', f'={tab}:', '@keep').stdout.strip(): return
     tmux('kill-session', '-t', '=' + tab)
-    if p.get('tab'): end(p)
+    if p.get('tab'): end(p)  # never AndCode's own process: that one is not in a tab
     now().tabs.discard(tab)
 
 def new_chat(where=''):
@@ -459,21 +445,31 @@ def new_chat(where=''):
     if not os.path.isdir(d): sys.exit(f'There is no folder {d}')
     with open('/proc/sys/kernel/random/uuid') as h: open_chat(Chat('claude', h.read().strip(), time.time(), '', d, ''), new=True)
 
+def born_in_app(c):
+    """True for a chat that was started in AndCode's chat screen."""
+    try:
+        with open(c.file, 'rb') as h: m = re.search(rb'"entrypoint":\s*"([^"]*)"', h.read(1 << 20))
+        return bool(m) and m[1] == b'sdk-cli'
+    except OSError: return False
+
 def open_chat(c, new=False):
     """Show a chat full screen. Comes back when you leave the chat or when it ends."""
     LOOKED.clear()
     p = now().claude.get(c.id)
     tab = p['tab'] if p and p['tab'] else tab_name(c.tool, c.id)
-    if p and p['tab'] and p.get('status') == 'idle' and behind(c, p):  # start our copy again, so that it knows the new messages
-        close(c)
-        p = p.get('app')
-    if p and (PLAIN or tab not in now().tabs):
-        do = settle(p)
+    if p and not p['app'] and tab not in now().tabs:  # typed as "claude" in some terminal, which cannot be shared
+        do = ask('This chat is also open in another terminal.', ('close', 'Continue here', 'Closes it there. Nothing is lost.'), ('live', 'Only watch it live', '')) \
+            if p.get('status') == 'idle' else ask('This chat is working in another terminal right now.', ('live', 'Watch it live', ''))
         if do == 'live': return live(c.id)
         if do == 'close' and not end(p): return ask('It could not be closed there. Try again in a moment.')
         if not do: return
+        p = None
     if not os.path.isdir(c.cwd): return ask(f'The folder of this chat is gone: {c.cwd}')
-    run = {'claude': ['claude', '--session-id' if new else '--resume', c.id], 'codex': ['codex', 'resume', c.id, '--no-daemon'], 'opencode': ['opencode', '--session', c.id]}[c.tool]
+    run = {'codex': ['codex', 'resume', c.id, '--no-daemon'], 'opencode': ['opencode', '--session', c.id]}.get(c.tool)
+    if not run:  # a Claude chat: shared with AndCode's chat screen, or in Claude Code's own screen if it never was there
+        shared = p and p['app'] or born_in_app(c)
+        run = [*shlex.split(ME), c.id] + (['--new'] if new else [] if shared else ['--full'])
+        run[2] += '-room'
     if PLAIN: return subprocess.run(run, cwd=c.cwd)
     if tab not in now().tabs:
         # What AndCode gives Claude too. The approval wait is longer because you answer in the terminal.

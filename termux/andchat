@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# andchat: your AndCode chats, here in Termux. Words after it are passed on, see: andchat help
+# andchat: your AndCode chats, in Termux or in another app on this phone. Words after it are passed on, see: andchat help
 KNOWN=~/.ssh/andchat_known_hosts
 [ -s "$KNOWN" ] || { echo "Not connected to AndCode yet."; echo "Run setup.sh in AndCode (Tools > Terminal)."; exit 1; }
 read -r AT _ <"$KNOWN"; PORT=${AT##*:}
@@ -12,14 +12,14 @@ while :; do
   if ! up; then
     echo "AndCode is not answering." >&2
     [ -n "$TTY" ] || exit 1
-    printf '%s\n' 'Press Enter to open AndCode, then come back.' 'This goes on by itself (Ctrl+C stops it).' \
-      'Still nothing? In AndCode, send a message' 'in a Claude chat or open Tools > Terminal.'
+    ! command -v am >/dev/null || printf 'Press Enter to open AndCode, then come back.\n'
+    printf '%s\n' 'This goes on by itself (Ctrl+C stops it).' 'Still nothing? In AndCode, send a message' 'in a Claude chat or open Tools > Terminal.'
     until up; do ! read -r -t 2 || am start -n com.yugahashimoto.andcode/.MainActivity >/dev/null 2>&1; done
   fi
   "${SSH[@]}" $TTY root@127.0.0.1 "/usr/local/bin/andchat $(printf '%q ' "$@")"; r=$?
   if [ $r != 255 ]; then  # not a broken connection
-    [ "${1:-}" = update ] && [ $r = 0 ] && T=$(mktemp) && "${SSH[@]}" root@127.0.0.1 cat /usr/local/share/andchat/termux-andchat >"$T" \
-      && [ -s "$T" ] && chmod 755 "$T" && mv "$T" "$PREFIX/bin/andchat"
+    [ "${1:-}" = update ] && [ $r = 0 ] && NEW=$("${SSH[@]}" root@127.0.0.1 tail -n +2 /usr/local/share/andchat/termux-andchat) \
+      && [ -n "$NEW" ] && printf '#!%s\n%s\n' "$BASH" "$NEW" >"$0.new" && chmod 755 "$0.new" && mv "$0.new" "$0"
     exit $r
   fi
   # Give the terminal back its normal state: full screen, taps, pasting, scrolling and cursor were set by the chat.

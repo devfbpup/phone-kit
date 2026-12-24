@@ -1,11 +1,12 @@
 #!/usr/bin/python3 -I
-"""Connects Termux on this phone; setup.sh runs it. Termux gets its files here and hands over its public key.
+"""Connects Termux, or another app with a Linux terminal, on this phone; setup.sh runs it. The other side gets its files here
+and hands over its public key. An argument is how many minutes that is possible.
 It listens on this phone only and answers nothing without the one-time code, so no other app can let itself in."""
 import http.server, io, os, re, secrets, shutil, subprocess, sys, tarfile, textwrap, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TERMUX = os.path.dirname(HERE) + '/termux'
-MINUTES, WRONG_TRIES = 15, 30
+MINUTES, WRONG_TRIES = int(sys.argv[1]) if len(sys.argv) > 1 else 15, 30
 
 def ports():
     try:
@@ -55,15 +56,15 @@ def main():
 
     try: server = http.server.HTTPServer(('127.0.0.1', port), Page)
     except OSError: sys.exit(f'Port {port} is in use. Is this setup still open in another terminal?')
-    say('AndCode is ready. Now paste this line in Termux:', f'  curl -sS 127.0.0.1:{port}/{code} | bash',
+    say('AndCode is ready. Now paste this line in Termux (or in Horus, or another app with a Linux terminal):', f'  curl -sS 127.0.0.1:{port}/{code} | bash',
         f'It works once, for {MINUTES} minutes. Leave this terminal open.',
-        "Another SSH app instead of Termux? Press Ctrl+C, then type: andchat addkey 'its public key'")
+        "An app that is only for SSH, like Moshi? Press Ctrl+C, then type: andchat addkey 'its public key'")
     end = time.time() + MINUTES * 60
     server.timeout = 5
     while not left['done']:
         if time.time() > end or left['tries'] <= 0: sys.exit('\nNobody connected. Run setup.sh again to get a new line.')
         server.handle_request()
-    say('Termux is connected. Type  andchat  there.', 'Leave this terminal open for now. From the next time AndCode starts, the connection opens by itself.')
+    say('Connected. Type  andchat  there.', 'Leave this terminal open for now. From the next time AndCode starts, the connection opens by itself.')
 
 if __name__ == '__main__':
     try: main()

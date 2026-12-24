@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Tests for andchat. They use their own home folder, tmux server and stand-in agents, so they never touch real chats.
 All:  python3 tests/test_andchat.py      One group:  python3 tests/test_andchat.py Reading"""
-import glob, importlib.machinery, importlib.util, json, os, random, re, shutil, socket, sqlite3, subprocess, sys, tempfile, time, unittest
+import glob, importlib.machinery, importlib.util, json, os, random, re, shutil, socket, sqlite3, subprocess, sys, tempfile, time, unittest, unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ANDCHAT = ROOT + '/andcode/andchat'
@@ -17,7 +17,7 @@ class Phone(unittest.TestCase):
         for d in ('home', 'work', 'bin', 'tmux', 'home/.claude/projects/fake'): os.makedirs(f'{self.dir}/{d}')
         for n in ('claude', 'codex', 'opencode'): os.symlink(ROOT + '/tests/fake_agent', f'{self.dir}/bin/{n}')
         self.env = {'HOME': self.home, 'ANDCHAT_DIR': self.work, 'PATH': f'{self.dir}/bin:/usr/local/bin:/usr/bin:/bin', 'TMUX_TMPDIR': self.dir + '/tmux',
-                    'TERM': 'xterm-256color', 'LANG': 'C.UTF-8', 'SSH_CONNECTION': 'test'}
+                    'TERM': 'xterm-256color', 'LANG': 'C.UTF-8', 'SSH_CONNECTION': 'test', 'ANDCHAT_RUN': self.dir + '/run'}
         self.agents = []
 
     def tearDown(self):
@@ -41,13 +41,13 @@ class Phone(unittest.TestCase):
         return found
 
     # chats on disk
-    def chat(self, i, *said, age=60, cwd=None, extra=()):
-        """A Claude chat file. said: 'you: text' or 'claude: text'."""
+    def chat(self, i, *said, age=60, cwd=None, extra=(), entry='cli'):
+        """A Claude chat file. said: 'you: text' or 'claude: text'. entry: 'sdk-cli' for a chat that was started in AndCode."""
         path = f'{self.home}/.claude/projects/fake/{i}.jsonl'
         with open(path, 'w') as h:
             for s in said:
                 who, text = ('user', s[5:]) if s.startswith('you: ') else ('assistant', s[8:])
-                h.write(json.dumps({'type': who, 'entrypoint': 'sdk-cli', 'timestamp': '2026-01-01T00:00:00.000Z', 'cwd': cwd or self.work,
+                h.write(json.dumps({'type': who, 'entrypoint': entry, 'timestamp': '2026-01-01T00:00:00.000Z', 'cwd': cwd or self.work,
                                     'message': {'role': who, 'content': [{'type': 'text', 'text': text}]}}, ensure_ascii=False) + '\n')
             for d in extra: h.write(json.dumps(d) + '\n')
         os.utime(path, (time.time() - age,) * 2)
@@ -64,12 +64,36 @@ class Phone(unittest.TestCase):
         if name:
             with open(self.home + '/.codex/session_index.jsonl', 'a') as h: h.write(json.dumps({'id': i, 'thread_name': name}) + '\n')
 
-    def agent(self, i, status='idle', entry='sdk-cli'):
-        """A running agent that is not in tmux, like the ones AndCode starts."""
-        p = subprocess.Popen([self.dir + '/bin/claude', '--resume', i], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, cwd=self.work, env={**self.env, 'FAKE_ENTRY': entry, 'FAKE_STATUS': status})
+    def agent(self, i, status='idle'):
+        """Claude in a terminal that is not one of andchat."""
+        p = subprocess.Popen([self.dir + '/bin/claude', '--resume', i], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, cwd=self.work, env={**self.env, 'FAKE_STATUS': status})
         self.agents.append(p)
         self.until(lambda: os.path.exists(f'{self.home}/.claude/sessions/{p.pid}.json'))
         return p
+
+    def andcode(self, i, status='idle', slow=0):
+        """The Claude process that AndCode's chat screen has for a chat. p.write() is you in AndCode, p.shown() is what you see there.
+        slow: how long its status file is half-written, as on a phone with too much to do."""
+        out = open(f'{self.dir}/andcode-{len(self.agents)}', 'w+')
+        self.addCleanup(out.close)
+        passes = subprocess.Popen(['cat'], stdin=subprocess.PIPE, stdout=out)  # a pipe, like the real one
+        p = subprocess.Popen([self.dir + '/bin/claude', '--print', '--permission-mode', 'acceptEdits', '--resume', i], stdin=subprocess.PIPE, stdout=passes.stdin, cwd=self.work,
+                             env={**self.env, 'ANDCODE_ANDROID_SESSION_ID': i, 'FAKE_STATUS': status, 'FAKE_SLOW': str(slow)})
+        passes.stdin.close()
+        self.agents.append(p)
+        self.addCleanup(passes.wait)
+        def write(text): p.stdin.write(json.dumps({'type': 'user', 'message': {'role': 'user', 'content': [{'type': 'text', 'text': text}]}}).encode() + b'\n'); p.stdin.flush()
+        def shown():
+            with open(out.name) as h: found = [json.loads(l) for l in h if l.endswith('\n')]
+            return [d.get('subtype') or d['message']['content'][0].get('text') or d['message']['content'][0]['type'] for d in found]
+        p.write, p.shown = write, shown
+        self.until(lambda: os.path.exists(f'{self.home}/.claude/sessions/{p.pid}.json'))
+        return p
+
+    def hooks(self):
+        """The hooks that setup.sh adds."""
+        with open(self.home + '/.claude/settings.json', 'w') as h:
+            json.dump({'hooks': {e: [{'hooks': [{'type': 'command', 'command': f'{ROOT}/andcode/andchat-hook {w}'}]}] for e, w in (('SessionStart', 'start'), ('UserPromptSubmit', 'prompt'))}}, h)
 
     # using andchat
     def cmd(self, *args, **env):
@@ -77,16 +101,9 @@ class Phone(unittest.TestCase):
 
     def outer(self, *args): return subprocess.run(['tmux', '-L', os.path.basename(self.dir), '-f', '/dev/null', *args], capture_output=True, text=True)
 
-    def open(self, *args, size=(48, 36), alone=True, **env):
-        """Start andchat on the pretend screen. alone: this connection does not run inside an AndCode chat."""
-        start = [sys.executable, '-IS', ANDCHAT]
-        if alone:
-            with open(self.dir + '/alone.py', 'w') as h: h.write(f'''import importlib.machinery, importlib.util, sys
-l = importlib.machinery.SourceFileLoader('andchat', {ANDCHAT!r}); m = importlib.util.module_from_spec(importlib.util.spec_from_loader('andchat', l)); sys.dont_write_bytecode = True; l.exec_module(m)
-m.carries_us = lambda p: False
-m.main(sys.argv[1:])''')
-            start = [sys.executable, '-I', self.dir + '/alone.py']
-        self.run_on_screen(*start, *args, size=size, **env)
+    def open(self, *args, size=(48, 36), **env):
+        """Start andchat on the pretend screen."""
+        self.run_on_screen(sys.executable, '-IS', ANDCHAT, *args, size=size, **env)
 
     def run_on_screen(self, *cmd, size=(48, 36), **env):
         vars_ = [f'{k}={v}' for k, v in {**self.env, **env}.items()]
@@ -113,11 +130,11 @@ m.main(sys.argv[1:])''')
 
     def tabs(self): return subprocess.run(['tmux', 'ls', '-F', '#{session_name}'], env=self.env, capture_output=True, text=True).stdout.split()
 
-    def module(self):
+    def module(self, name='/andcode/andchat'):
         old = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
         try:
-            l = importlib.machinery.SourceFileLoader('andchat', ANDCHAT)
+            l = importlib.machinery.SourceFileLoader('andchat', ROOT + name)
             m = importlib.util.module_from_spec(importlib.util.spec_from_loader('andchat', l))
             sys.dont_write_bytecode = True
             l.exec_module(m)
@@ -273,7 +290,7 @@ runpy.run_path({ANDCHAT!r}, run_name='__main__')"""
 class States(Phone):
     def test_words(self):
         for i in (A, B, C): self.chat(i, 'you: ' + i[0])
-        self.agent(A, 'busy'); self.agent(B, 'waiting', entry='cli')
+        self.andcode(A, 'busy'); self.agent(B, 'waiting')
         out = self.cmd('list').stdout
         self.assertIn('a  [working in AndCode]', out); self.assertIn('b  [needs you in another terminal]', out); self.assertTrue(out.rstrip().endswith('c') or 'c\n' in out)
 
@@ -357,11 +374,12 @@ class Opening(Phone):
         self.open('aaaaaaaa'); self.see(f'FAKE claude {A}'); self.assertEqual(sorted(self.tabs()), ['chat-aaaaaaaa', 'chat-bbbbbbbb'])
 
 
-class OpenInAndCodeToo(Phone):
+class OtherTerminal(Phone):
+    """A Claude that you typed in some other terminal cannot be shared, so andchat asks."""
     def test_continue_here(self):
         self.chat(A, 'you: a question')
         p = self.agent(A)
-        self.open('aaaaaaaa'); s = self.see('Only watch it live'); self.assertIn("also open in AndCode's chat screen", ' '.join(s.split()))
+        self.open('aaaaaaaa'); s = self.see('Only watch it live'); self.assertIn('also open in another terminal', ' '.join(s.split()))
         self.keys('Enter'); self.see('FAKE claude'); self.assertEqual(p.wait(5), 143)
 
     def test_back_leaves_everything_alone(self):
@@ -372,27 +390,109 @@ class OpenInAndCodeToo(Phone):
     def test_working_chat_is_never_closed(self):
         self.chat(A, 'you: a question', 'claude: an answer')
         p = self.agent(A, 'busy')
-        self.open('aaaaaaaa'); s = self.see('Open it here as well'); self.assertIn('is working', s); self.assertNotIn('Continue here', s)
-        self.tap('Only watch'); self.see('view only'); self.assertIn('an answer', self.screen())
+        self.open('aaaaaaaa'); s = self.see('Watch it live'); self.assertIn('is working', s); self.assertNotIn('Continue here', s)
+        self.tap('Watch it'); self.see('view only'); self.assertIn('an answer', self.screen())
         self.chat(A, 'you: a question', 'claude: an answer', 'you: more'); self.see('more'); self.keys('C-c'); self.see('LEFT 0'); self.assertIsNone(p.poll())
 
-    def test_chat_that_carries_the_connection(self):
-        self.chat(A, 'you: a question')
-        p = self.agent(A)
-        self.open('aaaaaaaa', alone=False); s = self.see('Open it here as well')
-        if 'also carries this connection' in ' '.join(s.split()):  # only under PRoot, where all of this test runs in one
-            self.assertNotIn('Continue here', s); self.keys('Enter'); self.see('FAKE claude'); self.assertIsNone(p.poll())
 
-    def test_old_copy_is_started_again(self):
-        """AndCode wrote in the chat after our copy was opened: our copy has to read the chat again."""
-        self.chat(A, 'you: a question')
-        self.open('aaaaaaaa'); self.see('FAKE claude'); self.type('from the terminal\n'); self.see('SAID from the terminal'); self.keys('C-q'); self.see('LEFT 0'); self.outer('kill-server')
-        self.open('aaaaaaaa'); self.see('SAID from the terminal'); self.keys('C-q'); self.see('LEFT 0'); self.outer('kill-server')  # nothing new: the same copy
-        time.sleep(1.1)
-        p = self.agent(A); p.stdin.write(b'from andcode\n'); p.stdin.flush()
-        self.until(lambda: 'from andcode' in self.cmd('_preview', A, '').stdout)
-        p.terminate(); p.wait()
-        self.open('aaaaaaaa'); self.assertNotIn('SAID', self.see('FAKE claude')); self.assertEqual(self.tabs(), ['chat-aaaaaaaa'])
+class OneChat(Phone):
+    """The same chat in AndCode's chat screen and in the terminal: one Claude answers, and both places show everything."""
+    def setUp(self):
+        super().setUp()
+        self.hooks()
+        self.chat(A, 'you: first question', 'claude: first answer', entry='sdk-cli')
+
+    def answers(self, text):
+        """How often Claude answered this. Twice would mean that two of them were at work."""
+        with open(f'{self.home}/.claude/projects/fake/{A}.jsonl') as h: return h.read().count(f'"Answer to {text}"')
+
+    def test_write_in_both_places(self):
+        p = self.andcode(A, slow=0.3)
+        self.open('aaaaaaaa'); s = self.see('⇄ AndCode'); self.assertIn('❯ first question', s); self.assertIn('● first answer', s)
+        self.type('from the terminal\r'); self.see('● Answer to from the terminal')
+        self.until(lambda: p.shown() == ['> 💬 **You, in the terminal:** from the terminal', 'Answer to from the terminal', 'success'], p.shown())
+        p.write('from andcode'); s = self.see('● Answer to from andcode'); self.assertIn('❯ from andcode', s)
+        p.write('work 4'); self.see('Running…'); self.type('sent meanwhile\r'); self.type('and another\r'); s = self.see('● Answer to and another'); self.assertIn('❯ sent meanwhile', s)
+        self.until(lambda: p.shown()[-1] == 'success' and {'> 💬 **You, in the terminal:** sent meanwhile', '> 💬 **You, in the terminal:** and another', 'Answer to and another'} < set(p.shown()), p.shown())
+        self.assertEqual([self.answers(x) for x in ('from the terminal', 'from andcode', 'and another')], [1] * 3)
+        self.keys('C-q'); self.see('LEFT 0'); self.assertIsNone(p.poll()); self.assertEqual(self.tabs(), ['chat-aaaaaaaa'])
+
+    def test_terminal_first(self):
+        """AndCode has no process for this chat. It gets what it missed as soon as you write there."""
+        self.open('aaaaaaaa'); self.see('● first answer'); self.type('hello\r'); self.see('● Answer to hello')
+        p = self.andcode(A); p.write('here again'); self.see('● Answer to here again')
+        self.until(lambda: p.shown()[-1:] == ['success'], 'the end')
+        self.assertEqual(p.shown(), ['💻 *In the terminal, since you last wrote here:*', '> 💬 **You, in the terminal:** hello', 'Answer to hello', 'Answer to here again', 'success'])
+        self.assertEqual(len(glob.glob(self.home + '/.claude/sessions/*.json')), 1, 'only one Claude is left')
+        with open(self.home + '/.config/andchat/args/' + A) as h: self.assertEqual(json.load(h), ['--permission-mode', 'acceptEdits'], 'the settings of AndCode are used here too')
+
+    def test_andcode_joins_a_working_terminal(self):
+        """The new process of AndCode does not know the end of the chat. It must not answer, and must show everything."""
+        self.open('aaaaaaaa'); self.see('● first answer'); self.type('work 5\r'); self.see('Running…')
+        p = self.andcode(A, slow=0.3); p.write('from andcode'); s = self.see('● Answer to from andcode'); self.assertNotIn('Stopped', s)
+        self.until(lambda: p.shown()[-2:] == ['Answer to from andcode', 'success'], p.shown())
+        self.assertIn('> 💬 **You, in the terminal:** work 5', p.shown()); self.assertEqual(self.answers('from andcode'), 1)
+        self.type('more\r'); self.see('● Answer to more'); self.until(lambda: p.shown()[-3:] == ['> 💬 **You, in the terminal:** more', 'Answer to more', 'success'], p.shown())
+
+    def test_stop_from_both_places(self):
+        p = self.andcode(A)
+        self.open('aaaaaaaa'); self.see('⇄ AndCode'); p.write('work 60'); self.see('Running…'); self.keys('Escape'); self.see('Press Esc again'); self.keys('Escape'); self.see('Stopped. What should')
+        self.until(lambda: '⏹ *You stopped Claude in the terminal.*' in p.shown(), p.shown()); self.assertIsNone(p.poll())
+        p.write('work 61'); self.see('sleep 61'); self.type('not read yet\r'); time.sleep(1.2); p.kill(); p.wait()
+        self.see('Press Enter to send it again'); self.keys('Enter'); self.see('● Answer to not read yet'); self.assertEqual(self.answers('not read yet'), 1)
+
+    def test_claude_codes_own_screen(self):
+        p = self.andcode(A)
+        self.open('aaaaaaaa'); self.see('⇄ AndCode'); self.keys('C-f'); self.see('FAKE claude'); self.until(lambda: glob.glob(self.home + '/.claude/sessions/*.away'), 'the file out of the way'); self.type('typed there\r'); self.see('SAID typed there')
+        self.until(lambda: p.shown() == ['> 💬 **You, in the terminal:** typed there', 'Answer to typed there', 'success'], p.shown())
+        self.until(lambda: not glob.glob(self.home + '/.claude/sessions/*.away'), 'the file is back')
+        p.write('from andcode'); self.see('● Answer to from andcode'); self.assertIn('❯ typed there', self.screen()); self.assertEqual([self.answers(x) for x in ('typed there', 'from andcode')], [1, 1])
+        self.keys('C-f'); self.see('FAKE claude'); self.type('/exit\r'); self.see('^F: Claude Code')
+
+    def test_terminal_chat_goes_to_andcode(self):
+        """A chat from a terminal is in Claude Code's own screen, until you write in it in AndCode."""
+        self.chat(B, 'you: from a terminal')
+        self.open('bbbbbbbb'); self.see('FAKE claude'); self.type('more\r'); self.see('SAID more')
+        p = self.andcode(B); p.write('from andcode'); s = self.see('● Answer to from andcode'); self.assertIn('● Answer to more', s); self.assertIn('Answer to more', p.shown())
+
+    def test_messages_that_waited_long(self):
+        """Claude reads all of them at once and is done by then. AndCode has to get every one."""
+        m = self.module('/andcode/andchat-room')
+        with unittest.mock.patch.dict(os.environ, self.env): room = m.Room(A)
+        shown = []
+        room.chat.path = f'{self.home}/.claude/projects/fake/{A}.jsonl'; room.chat.recent(9)
+        room.app, room.busy, room.sent = {'pid': 0}, 'busy', [(t, time.time() - 60, False) for t in ('one', 'two', 'three')]
+        room.look = lambda: (setattr(room, 'busy', 0), room.idle()); room.to_app = lambda *lines: shown.extend(lines) or True
+        self.chat(A, 'you: first question', 'claude: first answer', 'you: one', 'you: two\nthree', entry='sdk-cli')
+        room.follow()
+        self.assertEqual([d['message']['content'][0]['text'].split(':** ')[1] for d in shown[:-1]], ['one', 'two\n> three']); self.assertEqual(shown[-1]['type'], 'result'); self.assertEqual(room.sent, [])
+
+    def test_question(self):
+        self.open('aaaaaaaa'); self.see('● first answer'); self.type('ask\r'); s = self.see('Type a number'); self.assertIn('? Which color?', s); self.assertIn('2  Blue  cold', s)
+        time.sleep(0.8); self.type('2\r'); self.see('● You chose Blue')
+
+    def test_andcodes_terminal(self):
+        """That one cannot show a full screen: the same thing line by line."""
+        self.env.pop('SSH_CONNECTION')
+        p = self.andcode(A)
+        self.open('aaaaaaaa', CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN='1'); self.see('live. Type a message'); self.type('hello\r'); self.see('● Answer to hello'); p.write('from andcode'); self.see('❯ from andcode')
+        self.see('● Answer to from andcode'); self.keys('C-c'); self.see('LEFT'); self.assertEqual(self.tabs(), []); self.assertIsNone(p.poll())
+
+    def test_without_a_tab_nothing_changes(self):
+        p = self.andcode(A); p.write('hello'); self.until(lambda: p.shown() == ['Answer to hello', 'success'], p.shown())
+        r = subprocess.run([ROOT + '/andcode/andchat-hook', 'prompt'], input=f'{{"session_id":"{A}","prompt":"x"}}', env={**self.env, 'ANDCODE_ANDROID_SESSION_ID': A}, capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+
+    def test_lines_fit_the_screen(self):
+        """Tables, code, changes and wide characters, on narrow and wide screens."""
+        room = self.module('/andcode/andchat-room')
+        text = '# Title\n| App | What |\n|---|---|\n| Moshi 日本語 | ' + 'words ' * 20 + '|\n\n- point ' + 'long ' * 20 + '\n```\n' + 'x' * 200 + '\n```\n**bold** `code` [link](https://example.com) 👍🏽 ' + '日本' * 40
+        change = {'structuredPatch': [{'oldStart': 1, 'newStart': 1, 'lines': ['-old', '+new ' + 'x' * 99, '\tsame']}]}
+        for item in (('you', text), ('claude', text), ('error', text), ('note', text), ('end', text), ('step', 'Bash', {'command': text}, text, False, None), ('step', 'Edit', {'file_path': '/a'}, '', False, change), ('step', 'Bash', {}, text, True, None)):
+            for w in (24, 48, 100):
+                for line in room.draw(item, w):
+                    plain = re.sub(r'\033\[[0-9;]*[mK]', '', line)
+                    self.assertLessEqual(room.size(plain), w, (item[0], w, plain)); self.assertNotRegex(plain, '[\x00-\x1f]')
 
 
 def free_port():
@@ -525,14 +625,23 @@ class Pairing(Phone):
 
     @unittest.skipUnless(os.path.exists('/etc/dropbear/dropbear_ed25519_host_key'), 'needs the key that setup.sh makes')
     def test_one_line_connects(self):
-        self.assertIn('Paste this line in Termux', self.paste(self.line, PREFIX='/usr').stdout)
         r = self.paste(self.line)
         self.assertIn('Ready. Type: andchat', r.stdout, r.stderr)
         with open(self.termux['HOME'] + '/.ssh/andchat_ed25519.pub') as a, open(self.home + '/.ssh/authorized_keys') as b: self.assertEqual(a.read(), b.read())
         with open(self.termux['HOME'] + '/.ssh/andchat_known_hosts') as h: self.assertRegex(h.read(), r'^\[127\.0\.0\.1\]:9 ssh-ed25519 AAAA\S+\n$')
         with open(self.termux['HOME'] + '/.termux/termux.properties') as h: self.assertIn('KEYBOARD', h.read())
         self.assertTrue(os.access(self.termux['PREFIX'] + '/bin/andchat', os.X_OK)); self.assertGreater(os.path.getsize(self.termux['HOME'] + '/.termux/font.ttf'), 10 ** 6)
-        self.assertEqual(self.server.wait(10), 0); self.assertIn('Termux is connected', self.server.stdout.read())
+        self.assertEqual(self.server.wait(10), 0); self.assertIn('Connected.', self.server.stdout.read())
+
+    @unittest.skipUnless(os.path.exists('/etc/dropbear/dropbear_ed25519_host_key'), 'needs the key that setup.sh makes')
+    def test_another_app_with_linux(self):
+        with open(self.home + '/.config/andchat/web-secret', 'w') as h: h.write('x')
+        self.assertIn('This is AndCode itself', self.paste(self.line, PREFIX='', HOME=self.home).stdout)
+        r = self.paste(self.line, PREFIX='', SHELL='/usr/bin/zsh'); home = self.termux['HOME']
+        self.assertIn('Open a new terminal and type: andchat', r.stdout, r.stderr); self.assertEqual(self.server.wait(10), 0)
+        with open(home + '/.local/bin/andchat') as h: self.assertRegex(h.readline(), '^#!/.*bash\n$')
+        with open(home + '/.zshrc') as h: self.assertIn('/.local/bin:$PATH', h.read())
+        self.assertTrue(os.access(home + '/.local/bin/andchat', os.X_OK)); self.assertFalse(os.path.exists(home + '/.termux'))
 
     @unittest.skipUnless(os.path.exists('/etc/dropbear/dropbear_ed25519_host_key'), 'needs the key that setup.sh makes')
     def test_wrong_code_gets_nothing(self):
@@ -587,8 +696,9 @@ class Termux(Phone):
 
     def test_update_renews_this_command(self):
         with socket.create_server(('127.0.0.1', self.port)):
-            self.run_on_screen('bash', ROOT + '/termux/andchat', 'update'); self.see('LEFT 0')
-        with open(self.dir + '/usr/bin/andchat') as h: self.assertEqual(h.read(), 'the newest\n')
+            mine = shutil.copy(ROOT + '/termux/andchat', self.dir + '/usr/bin/andchat')
+            self.run_on_screen('bash', mine, 'update'); self.see('LEFT 0')
+        with open(mine) as h: self.assertRegex(h.read(), '^#!/.*/bash\nthe newest\n$')
 
 
 class AndCodeTerminal(Phone):
