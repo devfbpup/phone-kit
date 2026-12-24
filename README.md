@@ -42,7 +42,8 @@ the other answer closes Claude.
   write while Claude is working, and to switch between AndCode and the terminal at any moment.
 - **Claude Code's own screen**, with all of its menus: press Ctrl+F in a Claude chat. AndCode keeps showing what happens.
   `/exit` goes back. New chats that you start in the terminal begin with this screen.
-- **AndCode's Terminal button** shows the chat used last, live. Ctrl+C goes to the command line.
+- **AndCode's Terminal button** shows the chat used last, live, line by line. Type a message there and press Enter; Ctrl+C goes
+  to the command line. A Codex or OpenCode chat is view only there.
 
 ### What to expect in AndCode's chat screen
 - What you typed in the terminal has the line **You, in the terminal**, because AndCode has no way to show it as yours.

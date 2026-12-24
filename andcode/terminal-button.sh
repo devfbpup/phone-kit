@@ -1,4 +1,4 @@
-# AndCode's Terminal button: show the chat used last, live and view only, before the command line.
+# AndCode's Terminal button: show the chat used last, live, before the command line. You can write in it too.
 # Ctrl+C goes to the command line. Turn off: touch ~/.config/andchat/no-auto     Back on: rm that file.
 # Only AndCode's own terminal sets this mix of variables; SSH, tmux and Claude's own shells are left alone.
 if [ -n "${BASH_VERSION:-}" ] && [ "${CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN:-}" = 1 ] && [ "${COLORTERM:-}" = truecolor ] \
@@ -11,8 +11,8 @@ if [ -n "${BASH_VERSION:-}" ] && [ "${CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN:-}" =
       echo "Opening your chat..."
       # AndCode may type a command (a project action) into a new terminal: run that instead.
       if IFS= read -r -t 1 line; then [ -z "$line" ] || { history -s -- "$line"; eval "$line"; }; return; fi
-      /usr/local/bin/andchat live --all
-      printf '\nCommand line. Type  andchat  to write in a chat here, or  andchat live  to watch again.\n'
+      /usr/local/bin/andchat _button
+      printf '\nCommand line. Type  andchat  to come back to your chats.\n'
     }
     _andchat_old=${PROMPT_COMMAND:-}
     PROMPT_COMMAND=_andchat_first

@@ -30,14 +30,17 @@ door() {
     kill "$pid"  # you chose another port
   fi
   for pid in $(pgrep -f "^$1 .*[: ]$port "); do alive "$pid" || end "$pid"; done 2>/dev/null
+  : >"$C/$door.log"
   setsid env -i HOME="$HOME" USER=root SHELL=/bin/bash TMPDIR=/tmp LANG=C.UTF-8 \
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@" >"$C/$door.log" 2>&1 </dev/null &
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@" >>"$C/$door.log" 2>&1 </dev/null &
   pid=$!; sleep 1
   # It stops at once when the port is taken. Then the door is open already, only its number was not on file.
   kill -0 "$pid" 2>/dev/null || pid=$(pgrep -of "^$1 .*[: ]$port ") || return
   echo "$pid $port" >"$C/$door.pid"
 }
 doors() {
+  # Once an hour: some apps knock on every port again and again, and the logs of that must not fill the phone.
+  turn=$(((${turn:-0} + 1) % 240)); [ $turn != 1 ] || find "$C" -name '*.log' -size +200k -exec truncate -s 0 {} +
   ports
   door ssh "$SSH" dropbear -F -E -s -j -k -p "127.0.0.1:$SSH" -r /etc/dropbear/dropbear_ed25519_host_key
   read -r secret <"$C/web-secret" && [ -n "$secret" ] || return  # never without the secret address

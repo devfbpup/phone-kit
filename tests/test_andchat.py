@@ -105,23 +105,24 @@ class Phone(unittest.TestCase):
         """Start andchat on the pretend screen."""
         self.run_on_screen(sys.executable, '-IS', ANDCHAT, *args, size=size, **env)
 
+    at = 'o'  # the pretend screen that the test looks at and types on; a test can have more of them
     def run_on_screen(self, *cmd, size=(48, 36), **env):
         vars_ = [f'{k}={v}' for k, v in {**self.env, **env}.items()]
-        self.outer('new-session', '-d', '-s', 'o', '-x', str(size[0]), '-y', str(size[1]), 'sh', '-c', 'trap : INT; "$@"; echo "LEFT $?"; sleep 99', 'sh', 'env', '-i', *vars_, *cmd)
+        self.outer('new-session', '-d', '-s', self.at, '-x', str(size[0]), '-y', str(size[1]), 'sh', '-c', 'trap : INT; "$@"; echo "LEFT $?"; sleep 99', 'sh', 'env', '-i', *vars_, *cmd)
 
-    def screen(self): return self.outer('capture-pane', '-p', '-t', 'o').stdout
+    def screen(self): return self.outer('capture-pane', '-p', '-t', self.at).stdout
 
     def until(self, ok, what='that', seconds=12):
         end = time.time() + seconds
         while time.time() < end:
             if r := ok(): return r
-            time.sleep(0.1)
+            time.sleep(0.25)  # every look at the screen starts a program, which is slow on a phone
         self.fail(f'waited for {what!r}, the screen shows:\n{self.screen()}')
 
     def see(self, text): return self.until(lambda: text in (s := self.screen()) and s, text)
     def gone(self, text): return self.until(lambda: text not in (s := self.screen()) and s, 'no ' + text)
-    def keys(self, *k): self.outer('send-keys', '-t', 'o', *k)
-    def type(self, text): self.outer('send-keys', '-t', 'o', '-l', text)
+    def keys(self, *k): self.outer('send-keys', '-t', self.at, *k)
+    def type(self, text): self.outer('send-keys', '-t', self.at, '-l', text)
 
     def tap(self, text):
         line, col = next((n, l.index(text)) for n, l in enumerate(self.see(text).split('\n'), 1) if text in l)
@@ -275,6 +276,19 @@ runpy.run_path({ANDCHAT!r}, run_name='__main__')"""
         self.assertIn('password=made-up\n', git('fill', 'protocol=https\nhost=github.com\n\n'))
         git('approve', 'protocol=https\nhost=github.com\nusername=other\npassword=other\n\n'); git('reject', 'protocol=https\nhost=github.com\nusername=x-access-token\npassword=made-up\n\n')
         with open(saved) as h: self.assertEqual(h.read(), 'https://x-access-token:made-up@github.com\n')
+
+    def test_ctrl_c_while_starting(self):
+        """No Python error on the screen, and no signal: ssh would call that a broken connection, and Termux would start again."""
+        for program in ('andchat', 'andchat-room'):
+            pressed = f"""import builtins, os, runpy, sys
+real, sys.argv = builtins.__import__, ['andchat', {A!r}]
+def load(name, *a, **k):
+    if name == 'subprocess': os.kill(os.getpid(), 2)  # you press Ctrl+C while Python loads this part
+    return real(name, *a, **k)
+builtins.__import__ = load
+runpy.run_path({ROOT + '/andcode/' + program!r}, run_name='__main__')"""
+            r = subprocess.run([sys.executable, '-IS', '-c', pressed], env=self.env, capture_output=True, text=True, timeout=20)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (130, '', ''), program)
 
     def test_nothing_to_list(self):
         self.assertIn('Start one with: andchat new', self.cmd('list').stderr)
@@ -478,10 +492,78 @@ class OneChat(Phone):
         self.open('aaaaaaaa', CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN='1'); self.see('live. Type a message'); self.type('hello\r'); self.see('● Answer to hello'); p.write('from andcode'); self.see('❯ from andcode')
         self.see('● Answer to from andcode'); self.keys('C-c'); self.see('LEFT'); self.assertEqual(self.tabs(), []); self.assertIsNone(p.poll())
 
+    def terminal(self, *args):
+        """A screen like AndCode's own Terminal, next to the other one."""
+        self.at = 't'
+        env, self.env = self.env, {k: v for k, v in self.env.items() if k != 'SSH_CONNECTION'}
+        self.open(*args, CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN='1'); self.env = env
+        self.see('Type a message')
+
+    def test_termux_first_then_andcodes_terminal(self):
+        """Two windows on one chat. The second one comes and goes, and the first one goes on taking care of the chat."""
+        p = self.andcode(A)
+        self.open('aaaaaaaa'); self.see('⇄ AndCode'); self.terminal('aaaaaaaa')
+        self.type('from the second\r'); self.see('● Answer to from the second'); self.at = 'o'; self.see('● Answer to from the second'); self.type('from the first\r'); self.see('● Answer to from the first')
+        self.at = 't'; s = self.see('● Answer to from the first'); self.assertEqual(s.count('from the second'), 2, 'what you typed there is not shown twice'); self.keys('C-c'); self.see('LEFT 0')
+        self.at = 'o'; self.keys('C-f'); self.see('FAKE claude'); self.type('own screen\r'); self.see('SAID own screen'); time.sleep(1.5)
+        p.write('from andcode'); self.see('● Answer to from andcode'); self.assertEqual([self.answers(x) for x in ('from the second', 'from the first', 'own screen', 'from andcode')], [1] * 4)
+        self.until(lambda: p.shown()[-2:] == ['Answer to from andcode', 'success'], p.shown()); self.assertIn('> 💬 **You, in the terminal:** own screen', p.shown())
+
+    def test_andcodes_terminal_first_then_termux(self):
+        """The tab takes over, and the Terminal goes on as a window. The other way round when the tab is closed."""
+        p = self.andcode(A)
+        self.terminal('aaaaaaaa'); self.type('one\r'); self.see('● Answer to one')
+        self.at = 'o'; self.open('aaaaaaaa'); self.see('⇄ AndCode'); self.see('● Answer to one'); self.type('two\r'); self.see('● Answer to two')
+        self.at = 't'; self.see('❯ two'); self.see('● Answer to two'); self.type('three\r'); self.see('● Answer to three')
+        self.at = 'o'; self.see('● Answer to three'); self.assertEqual(self.cmd('close', 'aaaaaaaa').returncode, 0); self.see('LEFT 0')
+        self.at = 't'; self.type('four\r'); self.see('● Answer to four'); p.write('from andcode'); self.see('● Answer to from andcode')
+        self.assertEqual([self.answers(x) for x in ('one', 'two', 'three', 'four', 'from andcode')], [1] * 5)
+        self.until(lambda: [x[-5:] for x in p.shown() if x.startswith('> ')] == ['* one', '* two', 'three', ' four'], p.shown())
+
+    def test_termux_joins_while_claude_works_in_andcodes_terminal(self):
+        """That Claude cannot move to the tab before it is done. The tab shows it and passes on what you type."""
+        self.terminal('aaaaaaaa'); self.type('work 6\r'); self.until(lambda: self.answers('x') or '"sleep 6"' in open(f'{self.home}/.claude/projects/fake/{A}.jsonl').read(), 'the work to begin')
+        self.at = 'o'; self.open('aaaaaaaa'); s = self.see('Working'); self.assertNotIn('another terminal', s); self.type('typed meanwhile\r'); self.see('● Answer to typed meanwhile')
+        self.at = 't'; self.see('❯ typed meanwhile'); self.see('● Answer to typed meanwhile'); time.sleep(2.5); self.keys('C-c'); self.see('LEFT 0')
+        self.at = 'o'; self.type('alone now\r'); self.see('● Answer to alone now'); self.assertEqual([self.answers(x) for x in ('typed meanwhile', 'alone now')], [1, 1])
+
+    def test_question_in_the_second_window(self):
+        self.open('aaaaaaaa'); self.see('● first answer'); self.type('ask\r'); self.see('Type a number')
+        self.terminal('aaaaaaaa'); s = self.see('Which color?'); self.assertIn('2  Blue', s); self.type('2\r'); self.see('● You chose Blue')
+        self.at = 'o'; self.see('● You chose Blue'); self.assertNotIn('Which color', self.screen())
+
+    def test_own_screen_in_the_first_window(self):
+        """What you type in the second one closes Claude Code's own screen, so there is still only one Claude."""
+        self.open('aaaaaaaa'); self.see('● first answer'); self.keys('C-f'); self.see('FAKE claude'); self.type('own screen\r'); self.see('SAID own screen')
+        self.terminal('aaaaaaaa'); self.type('from the second\r'); self.see('● Answer to from the second'); self.assertEqual(len(glob.glob(self.home + '/.claude/sessions/*.json')), 1)
+        self.at = 'o'; self.assertIn('❯ own screen', self.see('● Answer to from the second')); self.see('^F: Claude Code')
+
+    def test_terminal_button(self):
+        self.chat(B, 'you: an older chat', age=900)
+        self.terminal('_button'); self.see('● first answer'); self.type('from the button\r'); self.see('● Answer to from the button'); self.keys('C-c'); self.see('LEFT 0'); self.outer('kill-server')
+        self.codex(B, ('user', 'a codex chat'), age=0); self.env.pop('SSH_CONNECTION')  # that one cannot be shared
+        self.open('_button', CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN='1'); self.assertIn('a codex chat', self.see('view only')); self.outer('kill-server')
+        os.utime(self.chat(A, 'you: first question', entry='sdk-cli')); self.agent(A)  # open as "claude" in some other terminal
+        self.open('_button', CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN='1'); self.assertIn('first question', self.see('view only')); self.outer('kill-server')
+        self.open('aaaaaaaa', CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN='1'); self.see('also open in another terminal')
+
     def test_without_a_tab_nothing_changes(self):
         p = self.andcode(A); p.write('hello'); self.until(lambda: p.shown() == ['Answer to hello', 'success'], p.shown())
         r = subprocess.run([ROOT + '/andcode/andchat-hook', 'prompt'], input=f'{{"session_id":"{A}","prompt":"x"}}', env={**self.env, 'ANDCODE_ANDROID_SESSION_ID': A}, capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+
+    def test_andcode_ended_the_space_of_the_tab(self):
+        """Without its PRoot nothing can be opened or started. No errors on the screen then, and no Claude that is left over."""
+        code = f"""import errno, os, runpy, sys
+real = os.stat
+def stat(*a, **k):
+    if os.access({self.dir + '/gone'!r}, os.F_OK): raise OSError(errno.ENOSYS, 'Function not implemented')
+    return real(*a, **k)
+os.stat, sys.argv = stat, ['andchat-room', {A!r}]
+runpy.run_path({ROOT + '/andcode/andchat-room'!r}, run_name='__main__')"""
+        self.run_on_screen(sys.executable, '-IS', '-c', code); self.see('● first answer'); self.type('work 60\r'); self.see('Running…')
+        with open(glob.glob(self.home + '/.claude/sessions/*.json')[0]) as h: own = json.load(h)['pid']
+        open(self.dir + '/gone', 'w').close(); s = self.see('LEFT 0'); self.assertNotIn('rror', s); self.until(lambda: not running(own), 'its Claude to end')
 
     def test_lines_fit_the_screen(self):
         """Tables, code, changes and wide characters, on narrow and wide screens."""
@@ -538,7 +620,11 @@ class Doors(Phone):
         self.assertIn(f'SSH: on (127.0.0.1:{self.ssh})', r.stdout); self.assertNotIn('off', r.stdout)
         self.until(lambda: answers(self.ssh) and answers(self.web), 'both doors')
         first = self.pid('ssh'), self.pid('web')
+        with open(self.conf + '/ssh.log', 'a') as h: h.write('x' * 300000)
         self.server(); self.assertEqual((self.pid('ssh'), self.pid('web')), first)
+        answers(self.ssh); self.until(lambda: os.path.getsize(self.conf + '/ssh.log'), 'a new line in the log')
+        with open(self.conf + '/ssh.log', 'rb') as h: log = h.read()
+        self.assertEqual((log[:1], b'xx' in log, b'\0' in log), (b'[', False, False), 'the log is short again, without a hole')
         os.unlink(self.conf + '/ssh.pid'); os.unlink(self.conf + '/web.pid')  # as after an update from the first version
         self.server(); self.assertEqual((self.pid('ssh'), self.pid('web')), first)
         os.kill(first[0], 9); self.until(lambda: not answers(self.ssh), 'the closed door')

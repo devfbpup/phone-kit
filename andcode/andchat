@@ -18,6 +18,8 @@ In a chat: tap "‹ Chats" at the top or press Ctrl+Q to come back to the list. 
 In a Claude chat: Ctrl+J starts a new line, Esc twice stops Claude, Ctrl+F opens Claude Code's own screen (/exit goes back).
 In the list: Enter opens, Tab shows or hides the preview, Ctrl+X closes a chat, Esc goes back.
 """
+import os, signal
+if __name__ == '__main__': signal.signal(signal.SIGINT, lambda *_: os._exit(130))  # Ctrl+C while this is still starting
 import collections, errno, glob, json, os, re, select, shlex, signal, subprocess, sys, time
 
 HOME = os.environ.get('HOME') or '/root'
@@ -25,6 +27,7 @@ CLAUDE = os.environ.get('CLAUDE_CONFIG_DIR') or HOME + '/.claude'
 CODEX = os.environ.get('CODEX_HOME') or HOME + '/.codex'
 OPENCODE = (os.environ.get('XDG_DATA_HOME') or HOME + '/.local/share') + '/opencode/opencode.db'
 CONF = HOME + '/.config/andchat'
+RUN = os.environ.get('ANDCHAT_RUN') or '/run/andchat'  # see andchat-room. Short on purpose: a socket's path has a length limit
 START = os.environ.get('ANDCHAT_DIR') or ('/workspace' if os.path.isdir('/workspace') else HOME)
 ME = f'{shlex.quote(sys.executable)} -IS {shlex.quote(os.path.abspath(__file__))}'
 # AndCode's own Terminal cannot show full-screen programs or feel taps: there it is a numbered list, without tmux.
@@ -445,6 +448,13 @@ def new_chat(where=''):
     if not os.path.isdir(d): sys.exit(f'There is no folder {d}')
     with open('/proc/sys/kernel/random/uuid') as h: open_chat(Chat('claude', h.read().strip(), time.time(), '', d, ''), new=True)
 
+def cared_for(c):
+    """Does a program take care of this chat already, in a tab or in AndCode's own Terminal? See andchat-room."""
+    import socket
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(1)
+        return s.connect_ex(f'{RUN}/{c.id[:13]}') == 0
+
 def born_in_app(c):
     """True for a chat that was started in AndCode's chat screen."""
     try:
@@ -452,12 +462,27 @@ def born_in_app(c):
         return bool(m) and m[1] == b'sdk-cli'
     except OSError: return False
 
+def room(c, how=''): return [sys.executable, '-IS', os.path.abspath(__file__) + '-room', c.id] + [how] * bool(how)
+
+def run_here(cmd, cwd):
+    """Run a program in this terminal. Ctrl+C is for that program: it takes a moment to end in good order."""
+    old = signal.signal(signal.SIGINT, lambda *_: None)
+    try: subprocess.run(cmd, cwd=cwd)
+    finally: signal.signal(signal.SIGINT, old)
+
+def button():
+    """What AndCode's Terminal button shows: the chat used last. You can write in it too, when it is a shared one."""
+    c = next(chats(), None)
+    p = now().claude.get(c.id) if c else None
+    if c and c.tool == 'claude' and os.path.isdir(c.cwd) and (p['app'] or cared_for(c) if p else born_in_app(c)): run_here(room(c, '--all'), c.cwd)
+    else: live('', True)
+
 def open_chat(c, new=False):
     """Show a chat full screen. Comes back when you leave the chat or when it ends."""
     LOOKED.clear()
     p = now().claude.get(c.id)
     tab = p['tab'] if p and p['tab'] else tab_name(c.tool, c.id)
-    if p and not p['app'] and tab not in now().tabs:  # typed as "claude" in some terminal, which cannot be shared
+    if p and not p['app'] and (PLAIN or tab not in now().tabs) and not cared_for(c):  # typed as "claude" in some terminal, which cannot be shared
         do = ask('This chat is also open in another terminal.', ('close', 'Continue here', 'Closes it there. Nothing is lost.'), ('live', 'Only watch it live', '')) \
             if p.get('status') == 'idle' else ask('This chat is working in another terminal right now.', ('live', 'Watch it live', ''))
         if do == 'live': return live(c.id)
@@ -468,9 +493,8 @@ def open_chat(c, new=False):
     run = {'codex': ['codex', 'resume', c.id, '--no-daemon'], 'opencode': ['opencode', '--session', c.id]}.get(c.tool)
     if not run:  # a Claude chat: shared with AndCode's chat screen, or in Claude Code's own screen if it never was there
         shared = p and p['app'] or born_in_app(c)
-        run = [*shlex.split(ME), c.id] + (['--new'] if new else [] if shared else ['--full'])
-        run[2] += '-room'
-    if PLAIN: return subprocess.run(run, cwd=c.cwd)
+        run = room(c, '--new' if new else '' if shared else '--full')
+    if PLAIN: return run_here(run, c.cwd)
     if tab not in now().tabs:
         # What AndCode gives Claude too. The approval wait is longer because you answer in the terminal.
         env = {'PATH': os.environ['PATH'], 'LANG': 'C.UTF-8', 'SHELL': '/bin/bash', 'USE_BUILTIN_RIPGREP': '0', 'CLAUDE_CODE_DISABLE_AUTOUPDATER': '1',
@@ -529,6 +553,7 @@ def main(a):
     if cmd in ('help', '-h', '--help'): print(__doc__)
     elif cmd == '_rows': sys.stdout.writelines(rows(text, int(os.environ.get('FZF_COLUMNS') or 80)))
     elif cmd == '_preview': preview(*rest)
+    elif cmd == '_button': button()
     elif cmd == 'live' and not text: live('', everything)
     elif cmd in ('live', 'close'):
         c = find(text) or sys.exit('No such chat. See: andchat list')
@@ -543,7 +568,8 @@ def main(a):
         # Two more places where this phone's GitHub sign-in can be, read only: the file where AndCode saves the one from its
         # settings (git gets that one only inside AndCode), and gh.
         saved = 'credential.helper=!f() { [ "$1" != get ] || git credential-store get; }; f'
-        if subprocess.run(['git', '-C', src, '-c', saved, '-c', 'credential.helper=!gh auth git-credential', 'pull', '--ff-only'], env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'}).returncode:
+        print('Getting the newest version...', flush=True)
+        if subprocess.run(['git', '-C', src, '-c', saved, '-c', 'credential.helper=!gh auth git-credential', 'pull', '-q', '--ff-only'], env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'}).returncode:
             sys.exit("Could not get the newest version, see above. If it is about a username: type  gh auth login  in AndCode's terminal first.")
         os.execvp('sh', ['sh', src + '/andcode/setup.sh', 'update'])
     elif cmd == 'list' or not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -557,6 +583,7 @@ def main(a):
     else: menu('' if a == ['menu'] else ' '.join(a))
 
 if __name__ == '__main__':
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     try: main(sys.argv[1:])
     except BrokenPipeError: os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
     except KeyboardInterrupt: sys.exit(130)

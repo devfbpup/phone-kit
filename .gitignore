@@ -5,3 +5,4 @@ web-secret
 .credentials.json
 *.jsonl
 *.apk
+__pycache__/

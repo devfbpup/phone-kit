@@ -12,15 +12,21 @@ AndCode can have a Claude process while "own" or "full" answers. That one does n
 so it must not answer. It only carries messages then: a hook passes on what you write in AndCode, and this program shows
 AndCode everything that happens here.
 
-  andchat-room ID [--full | --new]             the tab (starting with Claude Code's own screen, or as a new chat)
+One program takes care of a chat: a tab, or AndCode's own Terminal when there is no tab. A second window on the same chat only
+shows it and passes on what you type, see open_door().
+
+  andchat-room ID [--full | --new | --all]     the tab (starting with Claude Code's own screen, or as a new chat; --all shows
+                                               the whole chat in AndCode's Terminal, not only the end)
   andchat-room hook start | prompt | ask       called by andchat-hook, inside AndCode's Claude process
 """
+import os, signal
+if __name__ == '__main__': signal.signal(signal.SIGINT, lambda *_: os._exit(130))  # Ctrl+C while this is still starting
 import codecs, collections, errno, fcntl, glob, json, os, re, select, signal, socket, stat, subprocess, sys, termios, time, traceback, tty, types, unicodedata
 
 A = types.ModuleType('andchat')  # everything andchat knows about chats and running processes
 A.__file__ = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'andchat')
 with open(A.__file__) as h: exec(compile(h.read(), A.__file__, 'exec'), A.__dict__)
-RUN = os.environ.get('ANDCHAT_RUN') or '/run/andchat'  # short on purpose: a socket's path has a length limit
+RUN = A.RUN
 MISSED = A.CONF + '/missed'  # per chat: from which place in the file AndCode's chat screen has not seen it
 OFF, BOLD, DIM, ITALIC = '\033[0m', '\033[1m', '\033[2m', '\033[3m'
 GREEN, RED, ORANGE, CODE = '\033[38;5;71m', '\033[38;5;204m', '\033[38;5;173m', '\033[38;5;147m'
@@ -218,7 +224,8 @@ class Chat:
     def recent(self, want):
         """The last things in the chat."""
         if not self.found(): return []
-        end, back = os.path.getsize(self.path), 1 << 20
+        end = os.path.getsize(self.path)
+        back = 1 << 20 if want < 1000 else end
         while True:
             start, self.steps = max(0, end - back), {}
             found, self.pos = self.lines(start, end)
@@ -355,16 +362,16 @@ def put_back(away):
     except OSError: pass
 
 def ask_room(i, q, wait=8):
-    """Ask the tab of a chat something. None when there is no such tab."""
-    s = socket.socket(socket.AF_UNIX)
-    s.settimeout(wait)
-    try:
-        s.connect(f'{RUN}/{i[:13]}')
-        s.sendall(json.dumps(q).encode() + b'\n')
-        return json.loads(s.makefile().readline() or 'null')
-    except ConnectionRefusedError: os.unlink(f'{RUN}/{i[:13]}')  # left over from a tab that was killed
-    except (OSError, ValueError): pass
-    finally: s.close()
+    """Ask the program that takes care of a chat something. None when there is none, {} when it does not answer in time."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(wait)
+        try: s.connect(f'{RUN}/{i[:13]}')
+        except ConnectionRefusedError: return os.unlink(f'{RUN}/{i[:13]}')  # left over from a tab that was killed
+        except OSError as e: return {} if isinstance(e, (TimeoutError, BlockingIOError)) else None
+        try:
+            s.sendall(json.dumps(q).encode() + b'\n')
+            return json.loads(s.makefile().readline() or '{}')
+        except (OSError, ValueError): return {}
 
 def hook(what):
     """Runs inside AndCode's Claude process, before it answers."""
@@ -418,6 +425,7 @@ def pass_question(i, d):
 class Room:
     def __init__(self, i, how=''):
         self.id, self.how, self.chat, self.items = i, how, Chat(i), collections.deque(maxlen=150)
+        self.other = {}                             # what the program says that takes care of this chat, if this one does not
         self.app = self.own = self.full = None      # the processes, see at the top
         self.stale = 0                              # the process number of an "app" that must not answer
         self.behind = False                         # did anything happen in the chat that it does not know?
@@ -437,12 +445,18 @@ class Room:
         self.bell, ring = os.pipe()                 # a signal wakes up the loop in run()
         for fd in (self.bell, ring): os.set_blocking(fd, False)
         signal.set_wakeup_fd(ring)
+        self.left = False                           # Ctrl+C was pressed, or the tab was closed
+
+    def leave(self, *_): self.left = True           # not as an exception, because that can get lost at a bad moment
 
     # -- processes --
 
     def look(self):
         """Which Claude processes does this chat have now, and what are they doing?"""
         self.looked, app, state = time.time(), None, None
+        if not self.door and not self.open_door():
+            self.busy, self.since = self.other.get('busy', 0), self.other.get('since') or time.time()
+            return self.put_asks([(None, *x) for x in self.other.get('asks', [])], self.other.get('answers', {}))
         for p in A.processes():
             if self.full and p['pid'] == self.full.pid and p['sessionId'] != self.id: return self.moved(p['sessionId'])
             if p['sessionId'] != self.id: continue
@@ -481,6 +495,7 @@ class Room:
     def give_back(self, why):
         """Claude did not read what you sent: put it back where you typed it."""
         if not self.sent: return
+        if A.PLAIN: print(why, 'Type it again:', *(x[0] for x in self.sent), sep='\n', flush=True); self.sent = []; return
         self.text, self.sent = '\n'.join([x[0] for x in self.sent] + [self.text]).strip(), []
         self.cur = len(self.text)
         self.say(why + ' Press Enter to send it again.', 20)
@@ -645,6 +660,7 @@ class Room:
 
     def stop(self):
         """Stop Claude like Esc in Claude Code does. The chat goes on with your next message."""
+        if not self.door: return ask_room(self.id, {'do': 'stop'})
         q = json.dumps({'type': 'control_request', 'request_id': f'andchat-{time.time()}', 'request': {'subtype': 'interrupt'}}) + '\n'
         try:
             if self.full: A.tmux('send-keys', '-t', os.environ.get('TMUX_PANE', ''), 'Escape')
@@ -684,9 +700,13 @@ class Room:
 
     def ask(self, who, tool, what):
         """Who gets the answer: the number of a request of our own process, or a connection of pass_question()."""
-        if not self.asks: self.draft, self.text, self.cur, self.asked = self.text, '', 0, time.time()
-        self.asks.append((who, tool or '', what or {}))
-        if A.PLAIN: print('\n'.join(['']  + self.asking(self.w)), flush=True)
+        self.put_asks(self.asks + [(who, tool or '', what or {})], self.answers)
+
+    def put_asks(self, asks, answers):
+        if (asks, answers) == (self.asks, self.answers): return
+        if asks and not self.asks: self.draft, self.text, self.cur, self.asked = self.text, '', 0, time.time()
+        self.asks, self.answers = asks, answers
+        if asks and A.PLAIN: print('\n'.join([''] + self.asking(self.w)), flush=True)
 
     def asking(self, w):
         """The lines of the question that waits for you."""
@@ -723,19 +743,28 @@ class Room:
         self.tell({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': i, 'response': r}})
         for f, _ in waiting_questions(self.id): os.remove(f)  # AndCode must not go on asking
 
-    def enter(self, text): return self.answer(text) if self.asks else self.send(text)
+    def enter(self, text):
+        """You typed this and pressed Enter."""
+        for _ in range(5):
+            if self.door or self.open_door(): return self.answer(text) if self.asks else self.send(text)
+            if ask_room(self.id, {'do': 'say', 'text': text}, 20) is not None: break  # passed on
+        if not self.asks: self.sent.append((text, time.time(), True))
+        self.looked = 0
 
-    # -- the door for andchat-hook --
+    # -- the door for andchat-hook, and for another window on this chat --
 
     def open_door(self):
+        """Take care of this chat, if no other program does. A tab goes before AndCode's own Terminal, which ends as soon as you
+        leave its screen."""
         os.makedirs(RUN, mode=0o700, exist_ok=True)
-        path = f'{RUN}/{self.id[:13]}'
-        if ask_room(self.id, {'do': 'hello'}, 2): return False
-        try: os.unlink(path)
-        except OSError: pass
-        self.door = socket.socket(socket.AF_UNIX)
-        self.door.bind(path)
-        self.door.listen(4)
+        other = ask_room(self.id, {'do': 'hello', 'tab': not A.PLAIN}, 2)
+        self.other = other or {}
+        if other is not None and not other.get('yours'): return False
+        door = socket.socket(socket.AF_UNIX)
+        try: door.bind(f'{RUN}/{self.id[:13]}')
+        except OSError: return door.close()  # another one was faster
+        door.listen(4)
+        self.door, self.other, self.asks, self.answers = door, {}, [], {}
         return True
 
     def close_door(self):
@@ -752,13 +781,25 @@ class Room:
             q = json.loads(s.makefile().readline())
             if q['do'] == 'ask': return self.ask(s, q['tool'], q['input'])
             r = {}
-            if q['do'] in ('start', 'prompt'):
+            if q['do'] == 'hello':
+                if q.get('tab') and A.PLAIN and not self.asks and not self.full and not (self.own and (self.busy or self.sent)):
+                    self.end_own()
+                    self.close_door()  # before the answer, because the other one opens it then
+                    self.app, self.stale, self.looked, r = None, 0, time.time() + 2, {'yours': True}
+                else: r = {'app': bool(self.app), 'busy': self.busy, 'since': self.since, 'asks': [x[1:] for x in self.asks], 'answers': self.answers}
+            elif q['do'] == 'stop': self.stop()
+            elif q['do'] == 'say':
+                if A.PLAIN: print('\n'.join(draw(('you', q['text']), self.w)), flush=True)
+                self.look()
+                if self.full and not self.busy: self.end_full()
+                if self.full: self.queue.append(q['text'])  # until it is done
+                else: self.enter(q['text'])
+            elif q['do'] in ('start', 'prompt'):
                 self.look()
                 if self.app and self.app['pid'] == q['pid']: self.give_way()
                 if q['do'] == 'prompt' and q['pid'] == self.stale:
                     if not self.busy: self.end_full()
                     if self.stale: self.pass_on(q['text']); r['taken'] = True
-            elif q['do'] == 'say': self.enter(q['text'])
             s.sendall(json.dumps(r).encode() + b'\n')
         except (OSError, ValueError, KeyError, TypeError): pass
         s.close()
@@ -800,19 +841,18 @@ class Room:
 
     def run(self):
         plain = A.PLAIN
-        if not self.open_door():
-            if not plain: return print('This chat is open here already.')
         for f in glob.glob(A.CLAUDE + '/sessions/*.away'):  # left over from a tab that was killed
             if time.time() - os.stat(f).st_ctime > 60: put_back(f)
         self.look()
-        if self.how: self.start_full()
-        if not self.full: self.how = ''; self.show()
+        if self.how in ('--full', '--new') and self.door: self.start_full()
+        if not self.full: self.show(); self.how = ''
         alone, quiet = time.time(), 0
         while True:
             fds = [x for x in (self.bell, self.door, self.own and self.own.stdout, None if self.full else sys.stdin, *(x[0] for x in self.asks if not isinstance(x[0], str))) if x]
             wait = 0.05 if self.raw.startswith('\033') and not self.raw.startswith('\033[200~') else 0.25 if quiet < 40 else 1
             try: ready = select.select(fds, [], [], wait)[0]
             except InterruptedError: ready = []
+            if self.left: break
             if self.bell in ready and os.read(self.bell, 99) and self.modes: self.resized()
             if self.door in ready: self.visitor()
             if self.own and self.own.stdout in ready: self.listen()
@@ -823,8 +863,11 @@ class Room:
             elif sys.stdin in ready:
                 if self.read(plain) is False: return
             elif self.raw and wait == 0.05: self.keys(b'', True)
-            if time.time() - self.looked > 1: self.look()
+            if time.time() - self.looked > 1:
+                os.stat('/')  # this fails when AndCode ended the PRoot around us, see main()
+                self.look()
             new = self.follow()
+            if self.door and not self.app and not self.own and not self.full: self.give_back('Claude stopped before it read this.')
             quiet = 0 if new or ready else quiet + 1
             if self.queue and not self.full:
                 for t in self.queue: self.write_own(t)
@@ -858,6 +901,7 @@ class Room:
 
     def after_full(self):
         self.full = None
+        signal.signal(signal.SIGINT, self.leave)
         self.unhide()
         if not self.behind: self.stale = 0  # nothing happened there
         self.write('\033[?1049l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1004l\033[?2004l\033[<u\033[>4;0m\033[?25h' + OFF)
@@ -868,7 +912,8 @@ class Room:
         """Claude Code's own screen was closed by you, or it could not start. True to stay in this tab."""
         code, how = self.full.returncode, self.wanted
         if code and how:
-            input(f'\nClaude Code stopped with an error ({code}). The chat is saved.\nPress Enter to go back. ')
+            try: input(f'\nClaude Code stopped with an error ({code}). The chat is saved.\nPress Enter to go back. ')
+            except EOFError: pass
         if how: return False
         self.after_full()
         return True
@@ -879,8 +924,7 @@ class Room:
         """Put the chat on the screen."""
         if A.PLAIN:
             self.w = A.width()
-            self.items += self.chat.recent(20)
-            for x in self.items: print('\n'.join(draw(x, self.w)))
+            for x in self.chat.recent(10 ** 9 if self.how == '--all' else 20): print('\n'.join(draw(x, self.w)))
             return print(f'\n{DIM}── live. Type a message and press Enter to send it, Ctrl+C to leave ──{OFF}', flush=True)
         self.modes = termios.tcgetattr(0)
         tty.setraw(0)
@@ -942,7 +986,7 @@ class Room:
         if self.asks: out += self.asking(w)
         rows, (r, c) = self.box(w - 3, max(1, min(8, h // 3)))
         if self.hint and time.time() > self.until: self.hint = ''
-        keys = self.hint or ' · '.join(x for x in ('⇄ AndCode' if self.app else '', 'Esc Esc: stop' if self.busy else '^F: Claude Code', '^Q: chats') if x)
+        keys = self.hint or ' · '.join(x for x in ('⇄ AndCode' if self.app or self.other.get('app') else '', 'Esc Esc: stop' if self.busy else '^F: Claude Code', '^Q: chats') if x)
         foot = [f'{DIM}{"─" * w}{OFF}'] + [('❯ ' if not n else '  ') + x for n, x in enumerate(rows)] + [f'{DIM}{"─" * w}{OFF}']
         foot += [(ORANGE if self.hint else DIM) + '  ' + l + OFF for l in flow([(keys, '')], w - 3)[:3]]
         out = (out + ([''] if not out else []))[-max(0, h - 1 - len(foot)):] if h - 1 > len(foot) else []
@@ -968,8 +1012,7 @@ class Room:
         if not data: return False
         if not plain: return self.keys(data)
         for l in self.decode(data).split('\n'):
-            if l.strip() and self.door: self.enter(l.strip())
-            elif l.strip(): ask_room(self.id, {'do': 'say', 'text': l.strip()})
+            if l.strip(): self.enter(l.strip())
 
     def keys(self, data, late=False):
         self.raw += self.decode(data)
@@ -1000,9 +1043,8 @@ class Room:
             if t[:c].endswith('\\'): self.text, self.cur = t[:c - 1] + '\n' + t[c:], c; return
             if not t.strip() or self.asks and time.time() - self.asked < 0.7: return  # that Enter was not for this question
             self.text, self.cur, self.nth, self.hint = '', 0, 0, ''
-            if self.asks: return self.answer(t.strip())
-            self.old.append(t)
-            self.send(t.strip())
+            if not self.asks: self.old.append(t)
+            self.enter(t.strip())
         elif k in ('\n', '\033\r', '\033\n'): self.put('\n')
         elif k in ('\x7f', '\b'):
             while c and wide(t[c - 1]) == 0: c -= 1             # an accent goes together with its letter
@@ -1036,6 +1078,7 @@ class Room:
         elif k == '\x06':
             self.look()  # it can have finished just now
             if self.busy: self.say("Claude is working. Its own screen can open when it is done.")
+            elif not self.door: self.say("Not now: AndCode's Terminal has this chat open too.")
             elif self.app and self.app['pid'] != self.stale and carries(self.app) and not hooked(self.app):
                 self.say('Not in this chat: its Claude in AndCode carries this connection. Restart AndCode, then it works.', 15)
             else: self.start_full()
@@ -1045,17 +1088,21 @@ def main(a):
     if a[:1] == ['hook']: return hook(a[1])
     os.makedirs(A.CONF, exist_ok=True)
     room = Room(a[0], a[1] if len(a) > 1 else '')
-    signal.signal(signal.SIGHUP, lambda *_: sys.exit())   # the tab was closed
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit())
+    for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM): signal.signal(s, room.leave)
     try: room.run()
-    except KeyboardInterrupt: pass
-    except Exception:
-        with open(A.CONF + '/room.log', 'a') as h: traceback.print_exc(file=h)
-        raise
+    except Exception as e:
+        if e.args[:1] == (errno.ENOSYS,):
+            # AndCode ended the PRoot around us, and nothing can be opened or started any more. Everything is saved. So this ends
+            # without a word: the tab closes, and then Termux connects again.
+            for p in filter(None, (room.own, room.full)): p.kill()
+            os._exit(0)
+        if not room.left:  # else it is about the screen of a closed tab
+            with open(A.CONF + '/room.log', 'a') as h: traceback.print_exc(file=h)
+            raise
     finally:
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         try: room.leave_screen()
-        except OSError: pass
+        except (OSError, termios.error): pass
         if room.full and room.full.poll() is None: room.full.terminate()
         room.unhide()
         room.end_own()
