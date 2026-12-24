@@ -11,13 +11,10 @@ You need [AndCode](https://github.com/yuga-hashimoto/and-code) with an agent sig
 
 1. **AndCode > Tools > Terminal:**
    ```
-   apk add github-cli
-   gh auth login
-   gh repo clone devfbpup/phone-kit /workspace/phone-kit
+   apk add git
+   git clone https://github.com/devfbpup/phone-kit /workspace/phone-kit
    sh /workspace/phone-kit/andcode/setup.sh
    ```
-   `gh auth login` shows a code. Open github.com/login/device in your browser and type it there. It is needed once per
-   phone, because this repository is private.
 2. **Termux:** paste the line that step 1 shows at the end.
 3. **Termux:** type `andchat`
 
