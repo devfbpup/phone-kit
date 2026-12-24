@@ -333,19 +333,30 @@ def unseen(i, chat, start=None):
     lines = [x for x in (for_app(i, x) for x in found) if x][-150:]
     return lines and [note_for_app(i, f'missed-{found[0].get("uuid")}', '💻 *In the terminal, since you last wrote here:*'), *lines]
 
-def outdated(chat, p):
-    """Was the end of this chat written by a terminal, after this process started? Then the process does not know it."""
+def outdated(chat, p, by=('cli',)):
+    """Was the end of this chat written by a terminal, after this process started? Then the process does not know it. by: how Claude
+    names itself in the file, "cli" for its own screen, "sdk-cli" for a process of AndCode or like those."""
+    start = p.get('startedAt', 0)
+    start = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(start / 1000)) + f'.{int(start) % 1000:03d}'
     for l in A.backwards(chat.path) if chat.found() else ():
         if b'"entrypoint"' in l and SHOWN.search(l):
             try: d = json.loads(l)
             except ValueError: continue
-            if d.get('entrypoint'): return d['entrypoint'] == 'cli' and d.get('timestamp', '') > time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(p.get('startedAt', 0) / 1000))
+            if d.get('entrypoint'): return d['entrypoint'] in by and d.get('timestamp', '') > start
     return False
 
 def carries(p):
     """Would ending this process of AndCode end us too? Its PRoot ends with it, and the connection can live in there."""
     t = A.tracer(p['pid'])
     return A.tracer(os.getpid()) == t == (A.stat(p['pid']) or ['', '0'])[1] != '0'
+
+def writing(p):
+    """Is this process there, but its status file cannot be read, because it is being written right now?"""
+    try:
+        with open(f"{A.CLAUDE}/sessions/{p['pid']}.json") as h: json.load(h)
+    except ValueError: return A.stat(p['pid'])[19:20] == [str(p.get('procStart'))]
+    except OSError: pass
+    return False
 
 def same(t): return ' '.join(A.clean(t).split())
 
@@ -476,8 +487,8 @@ class Room:
             if p['sessionId'] != self.id: continue
             if self.own and p['pid'] == self.own.pid or self.full and p['pid'] == self.full.pid: state = p
             elif (p['pid'] == (self.app or {}).get('pid') or A.by_app(p)) and (not app or p.get('startedAt', 0) > app.get('startedAt', 0)): app = p
+        if not app and self.app and (self.hidden and A.stat(self.app['pid']) or writing(self.app)): app = self.app
         if self.hidden:
-            if not app and self.app and A.stat(self.app['pid']): app = self.app
             if state and time.time() - state.get('startedAt', 0) / 1000 > 4 or not app or time.time() > self.hidden[1]: self.unhide()
         if (app or {}).get('pid') != (self.app or {}).get('pid'):
             if not app: self.lost()
@@ -617,9 +628,10 @@ class Room:
         self.after_full()
 
     def give_way(self):
-        """AndCode started its Claude. It answers from now on, unless the one here is still working. True if it answers."""
+        """AndCode started its Claude. It answers from now on, unless the one here is still working, or said something after that
+        one had started. True if it answers."""
         if not self.app or self.stale == self.app['pid']: return False
-        if self.own and (self.busy or self.sent) or self.full and self.busy:
+        if (self.own or self.full) and (self.busy or self.sent or outdated(self.chat, self.app, ('cli', 'sdk-cli'))):
             self.stale, self.behind = self.app['pid'], True
             return False
         self.end_own()
@@ -762,7 +774,8 @@ class Room:
     def enter(self, text):
         """You typed this and pressed Enter."""
         for _ in range(5):
-            if self.door or self.open_door(): return self.answer(text) if self.asks else self.send(text)
+            self.look()  # the other window on this chat can be gone since a moment, and AndCode can have started its Claude
+            if self.door: return self.answer(text) if self.asks else self.send(text)
             if ask_room(self.id, {'do': 'say', 'text': text}, 20) is not None: break  # passed on
         if not self.asks: self.sent.append((text, time.time(), True))
         self.looked = 0
@@ -1087,9 +1100,13 @@ class Room:
         row, lines = y - cursor + self.above, self.shown[0] if self.shown else ()
         for near in (0, 1, -1):  # a finger is not that exact, so the lines around a button count too, but not for an answer
             for a, b, what in lines[row + near][1] if 0 <= row + near < len(lines) else ():
-                if not a <= x < b or near and what.isdecimal(): continue
+                if not a <= x < b or what.isdecimal() and (near or not self.asks): continue  # it can be answered elsewhere just now
                 if not what.isdecimal(): return self.key(what)
-                if self.question()[2]: return self.put(', ' * bool(self.text) + what)
+                if self.question()[2]:  # more than one is possible: tap it again to take it back
+                    picked = re.findall('[0-9]+', self.text)
+                    self.text = ', '.join([n for n in picked if n != what] + [what] * (what not in picked))
+                    self.cur = len(self.text)
+                    return
                 self.text = what
                 return self.key('\r')
 

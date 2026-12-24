@@ -10,13 +10,14 @@ entry, status_file = 'sdk-cli' if lines else 'cli', f'{home}/sessions/{os.getpid
 if chat.startswith('dead'): sys.exit(print(f'No conversation found with session ID: {chat}') or 1)
 os.makedirs(home + '/sessions', exist_ok=True)
 with open('/proc/self/stat') as h: start = h.read().rsplit(')', 1)[1].split()[19]
+began = int(time.time() * 1000)
 tab = subprocess.run(['tmux', 'display-message', '-p', '#{session_name}:#{window_id}.#{pane_id}'], capture_output=True, text=True).stdout.strip() if 'TMUX' in env else ''
 
 def status(word):
     if name != 'claude': return
     with open(status_file, 'w') as h:
         time.sleep(float(env.get('FAKE_SLOW', 0)))  # half-written for a moment
-        json.dump({'pid': os.getpid(), 'sessionId': chat, 'cwd': os.getcwd(), 'startedAt': int(time.time() * 1000), 'procStart': start, 'entrypoint': entry,
+        json.dump({'pid': os.getpid(), 'sessionId': chat, 'cwd': os.getcwd(), 'startedAt': began, 'procStart': start, 'entrypoint': entry,
                    'version': '2.1.357', 'tmux': tab, 'status': word, 'statusUpdatedAt': int(time.time() * 1000)}, h)
 
 def leave(code):
@@ -29,7 +30,8 @@ def out(d): print(json.dumps(d), flush=True)
 def write(who, content):
     """A new entry in the chat file. Claude tells AndCode about all of them, except what you wrote yourself."""
     if isinstance(content, str): content = [{'type': 'text', 'text': content}]
-    d = {'type': who, 'uuid': str(time.time()), 'entrypoint': entry, 'cwd': os.getcwd(), 'message': {'id': f'msg-{time.time()}', 'role': who, 'content': content}}
+    now = time.time()
+    d = {'type': who, 'uuid': str(now), 'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(now)) + f'.{int(now * 1000) % 1000:03d}Z', 'pid': os.getpid(), 'entrypoint': entry, 'cwd': os.getcwd(), 'message': {'id': f'msg-{time.time()}', 'role': who, 'content': content}}
     with open(f'{home}/projects/fake/{chat}.jsonl', 'a') as h: h.write(json.dumps(d, separators=(',', ':')) + '\n')
     if lines and (who == 'assistant' or content[0]['type'] == 'tool_result'): out(d)
 

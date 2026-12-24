@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Tests for andchat. They use their own home folder, tmux server and stand-in agents, so they never touch real chats.
 All:  python3 tests/test_andchat.py      One group:  python3 tests/test_andchat.py Reading"""
-import glob, importlib.machinery, importlib.util, json, os, random, re, shutil, socket, sqlite3, subprocess, sys, tempfile, time, unittest, unittest.mock
+import glob, importlib.machinery, importlib.util, json, os, random, re, select, shutil, socket, sqlite3, subprocess, sys, tempfile, time, unittest, unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ANDCHAT = ROOT + '/andcode/andchat'
@@ -427,10 +427,17 @@ class OneChat(Phone):
         """How often Claude answered this. Twice would mean that two of them were at work."""
         return self.saved().count(f'"Answer to {text}"')
 
+    def answered_by(self, text):
+        """The process number of the Claude that did."""
+        return next((json.loads(l)['pid'] for l in self.saved().split('\n') if f'"Answer to {text}"' in l), 0)
+
     def room(self):
         """The program behind the tab, without a tab."""
-        m = self.module('/andcode/andchat-room')
-        with unittest.mock.patch.dict(os.environ, self.env): return m.Room(A)
+        m, env = self.module('/andcode/andchat-room'), unittest.mock.patch.dict(os.environ, self.env, clear=True)
+        env.start(); self.addCleanup(env.stop)
+        r = m.Room(A)
+        self.addCleanup(r.close_door)
+        return r
 
     def enough(self):
         """Ends "work 60". So a test does not depend on how fast the phone is."""
@@ -504,6 +511,11 @@ class OneChat(Phone):
         for x, y in ((5, 9), (5, 5), (1, 14), (99, 14), (5, 20), (5, 12)): room.tap(x, y, 12)
         room.key.assert_not_called(); self.assertEqual(room.text, '')  # next to an answer is no answer
         room.tap(5, 13, 12); room.tap(5, 14, 12); room.tap(5, 15, 12); self.assertEqual(room.key.call_args_list, [unittest.mock.call('stop')] * 3)
+        room.tap(5, 11, 12); self.assertEqual(room.text, '')  # that question was answered in AndCode just now
+        options = [{'label': x} for x in ('Red', 'Blue', 'Green')]
+        room.asks = [('r1', 'AskUserQuestion', {'questions': [{'question': 'Which?', 'multiSelect': True, 'options': options}]})]
+        room.shown = [('', ((0, 9, str(n)),)) for n in (1, 2, 3)], (0, 0); room.above = 0
+        for y, text in ((0, '1'), (2, '1, 3'), (0, '3'), (1, '3, 2')): room.tap(5, y, 0); self.assertEqual((room.text, room.cur), (text, len(text)))
 
     def test_typed_name_of_a_key(self):
         self.open('aaaaaaaa'); self.see('● first answer'); self.type('^F\r'); self.see('FAKE claude'); self.type('/exit\r'); self.see('CTRL+F'); self.type('ctrl + q\r'); self.see('LEFT 0'); self.assertNotIn('^F', self.saved())
@@ -601,6 +613,26 @@ class OneChat(Phone):
         self.at = 't'; self.type('four\r'); self.see('● Answer to four'); p.write('from andcode'); self.see('● Answer to from andcode')
         self.assertEqual([self.answers(x) for x in ('one', 'two', 'three', 'four', 'from andcode')], [1] * 5)
         self.until(lambda: [x[-5:] for x in p.shown() if x.startswith('> ')] == ['* one', '* two', 'three', ' four'], p.shown())
+
+    def test_first_words_after_the_other_window_closed(self):
+        """This one takes care of the chat now, and has to find AndCode's Claude before it sends anything."""
+        p, room = self.andcode(A), self.room()
+        def answered():
+            if select.select([room.door], [], [], 0)[0]: room.visitor()  # the hook of AndCode's Claude
+            return self.answered_by('hello')
+        room.enter('hello'); self.assertEqual(self.until(answered, 'the answer'), p.pid); self.until(lambda: p.shown()[-2:] == ['Answer to hello', 'success'], p.shown())
+
+    def test_andcodes_claude_starts_slowly(self):
+        """The terminal gets an answer meanwhile. AndCode's Claude does not know that one, so it must not go on with the chat."""
+        self.open('aaaaaaaa'); self.see('● first answer'); p = self.andcode(A, slow=4); self.type('hello\r'); self.see('● Answer to hello')
+        p.write('from andcode'); self.see('● Answer to from andcode'); self.assertEqual(self.answered_by('from andcode'), self.answered_by('hello'))
+        self.until(lambda: p.shown()[-2:] == ['Answer to from andcode', 'success'], p.shown()); self.assertIn('Answer to hello', p.shown()); self.assertEqual(self.answers('from andcode'), 1)
+
+    def test_status_file_that_cannot_be_read(self):
+        """Claude is writing it right now. It is still there, so no second one may start."""
+        p = self.andcode(A)
+        self.open('aaaaaaaa'); self.see('⇄ AndCode'); open(f'{self.home}/.claude/sessions/{p.pid}.json', 'w').close(); time.sleep(2.5); self.type('hello\r'); self.see('● Answer to hello')
+        self.assertEqual(self.answered_by('hello'), p.pid); self.until(lambda: p.shown()[-2:] == ['Answer to hello', 'success'], p.shown())
 
     def test_termux_joins_while_claude_works_in_andcodes_terminal(self):
         """That Claude cannot move to the tab before it is done. The tab shows it and passes on what you type."""
