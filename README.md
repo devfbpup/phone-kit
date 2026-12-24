@@ -43,11 +43,18 @@ the other answer closes Claude.
   - **Claude Code** opens Claude Code's own screen, with all of its menus. While Claude is working, it opens as soon as Claude
     is done. AndCode keeps showing what happens. **✕ Claude Code** at the top closes it, and so does `/exit`.
   - When Claude asks you something, tap an answer.
+- **Commands:** type `/` in a Claude chat to see all commands of Claude Code, and your own. Type more letters to search, swipe
+  to scroll. A tap fills a command in; ENTER or a second tap runs it. `/model`, `/effort` and some others show what you can
+  choose.
+  - Commands that need Claude Code's own screen, like `/resume` or `/permissions`, open it.
+  - `/clear` starts a new chat right here, and in AndCode too while `⇄ AndCode` shows above the line where you type. The old
+    chat stays in the list.
+  - The first `/` takes a few seconds, until Claude has told its commands. In Codex and OpenCode chats, `/` opens their own list.
 - **"Bypass Permissions mode":** Claude Code asks about this once in its own screen, if AndCode lets Claude work without asking
   you. "Yes, I accept" (press ↓, then ENTER) opens the screen, "No, exit" goes back.
 - **New chats** that you start in the terminal begin with Claude Code's own screen.
 - **AndCode's Terminal button** shows the chat used last, live, line by line. Type a message there and press Enter; Ctrl+C goes
-  to the command line. A Codex or OpenCode chat is view only there.
+  to the command line. `/` and Enter prints the commands. A Codex or OpenCode chat is view only there.
 
 ### What to expect in AndCode's chat screen
 - What you typed in the terminal has the line **You, in the terminal**, because AndCode has no way to show it as yours.

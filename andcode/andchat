@@ -19,7 +19,7 @@ In a Claude chat: tap the colored buttons at the bottom, or press the keys next 
   Stop          stops Claude (tap it twice)
   Claude Code   opens Claude Code's own screen with all of its menus. "✕ Claude Code" at the top closes it again.
   Chats         goes back to the list
-Also: CTRL+J starts a new line.
+Type / to see all commands: tap one, then press ENTER. CTRL+J starts a new line.
 In the list: ENTER opens, TAB shows or hides the preview, CTRL+X closes a chat, ESC goes back.
 """
 import os, signal
@@ -33,6 +33,7 @@ OPENCODE = (os.environ.get('XDG_DATA_HOME') or HOME + '/.local/share') + '/openc
 CONF = HOME + '/.config/andchat'
 RUN = os.environ.get('ANDCHAT_RUN') or '/run/andchat'  # see andchat-room. Short on purpose: a socket's path has a length limit
 START = os.environ.get('ANDCHAT_DIR') or ('/workspace' if os.path.isdir('/workspace') else HOME)
+NOBODY = '00000000-0000-4000-8000-000000000000'  # what the Claude process has as its chat that only tells its commands, see andchat-room
 ME = f'{shlex.quote(sys.executable)} -IS {shlex.quote(os.path.abspath(__file__))}'
 # AndCode's own Terminal cannot show full-screen programs or feel taps: there it is a numbered list, without tmux.
 PLAIN = os.environ.get('CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN') == '1' and not os.environ.keys() & {'TMUX', 'SSH_CONNECTION'}
@@ -237,7 +238,7 @@ def processes():
         try:
             p = status_file(f)
             s = stat(int(p['pid']))
-            if s and p['sessionId'] and str(p.get('procStart', s[19])) == s[19]: yield p
+            if s and p['sessionId'] not in ('', None, NOBODY) and str(p.get('procStart', s[19])) == s[19]: yield p
         except (OSError, ValueError, KeyError, TypeError): pass
 
 def by_app(p):
@@ -525,12 +526,19 @@ def attach(tab, title):
                  'bind-key', '-n', 'MouseDown1StatusRight', 'if-shell', '-F', '#{@full}', "run-shell -b 'kill -USR2 #{@full}'", ';']
         # @view: this tab shows the chat view of andchat-room, which has buttons. It gets told where you tap, and handles that in tap().
         # It does not ask for the mouse itself, because then you could not scroll back and select text as in every other tab.
+        # While its list of commands is open, it sets keypad_cursor_flag. A swipe scrolls that list then, not the chat.
         tap = "run-shell -t = -C \"send-keys -t '#{pane_id}' -l '\033[<#{mouse_x};#{mouse_y};#{cursor_y}M'\""
-        does += ['bind-key', '-n', 'MouseDown1Pane', 'if-shell', '-F', '-t', '=', '#{@view}', 'select-pane -t = ; ' + tap, 'select-pane -t = ; send-keys -M', ';',
-                 'bind-key', '-n', 'SecondClick1Pane', 'if-shell', '-F', '-t', '=', '#{@view}', tap, 'send-keys -M', ';',
-                 # What tmux does anyway, copy the word, but not for the buttons: those are under the line where you type.
-                 'bind-key', '-n', 'DoubleClick1Pane', 'if-shell', '-F', '-t', '=', '#{&&:#{@view},#{e|>=:#{mouse_y},#{cursor_y}}}', '',
-                 "select-pane -t = ; if-shell -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' { send-keys -M } { copy-mode -H ; send-keys -X select-word ; run-shell -d 0.3 ; send-keys -X copy-pipe-and-cancel }", ';']
+        mine, listed = '#{&&:#{@view},#{||:#{keypad_cursor_flag},#{e|>=:#{mouse_y},#{cursor_y}}}}', '#{&&:#{@view},#{keypad_cursor_flag}}'  # the list or a button
+        def copy(what): return "select-pane -t = ; if-shell -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' { send-keys -M } { copy-mode -H ; send-keys -X select-%s ; run-shell -d 0.3 ; send-keys -X copy-pipe-and-cancel }" % what
+        for key, when, then, other in (  # the last one is what tmux does anyway
+                ('MouseDown1Pane', '#{@view}', 'select-pane -t = ; ' + tap, 'select-pane -t = ; send-keys -M'),
+                ('SecondClick1Pane', '#{@view}', tap, 'send-keys -M'),  # quick taps count together, also in different places
+                ('DoubleClick1Pane', mine, '', copy('word')), ('TripleClick1Pane', mine, tap, copy('line')),
+                ('WheelUpPane', listed, "send-keys -t = -l '\033[<A'", "if-shell -F -t = '#{||:#{alternate_on},#{pane_in_mode},#{mouse_any_flag}}' { send-keys -M } { copy-mode -e }"),
+                ('WheelDownPane', listed, "send-keys -t = -l '\033[<B'", 'send-keys -M')):
+            does += ['bind-key', '-n', key, 'if-shell', '-F', '-t', '=', when, then, other, ';']
+        for keys, other in (('copy-mode', ''), ('copy-mode-vi', 'command-prompt -T search -p "(search down)" { send-keys -X search-forward -- "%%" }')):  # when you scrolled back
+            does += ['bind-key', '-T', keys, '/', 'if-shell', '-F', '#{@view}', 'send-keys -X cancel ; send-keys /', other, ';']
     inside = os.environ.get('TMUX')
     r = subprocess.run(['tmux', '-u', *does, 'switch-client' if inside else 'attach-session', '-t', '=' + tab], stderr=subprocess.PIPE, text=True)
     if r.returncode: return ask(f'tmux could not show the chat: {r.stderr.strip()}')

@@ -44,7 +44,20 @@ def hook(event, **more):
     said = [subprocess.run(['sh', '-c', x['command']], input=given, text=True, stdout=subprocess.PIPE, env={**env, 'CLAUDE_PID': str(os.getpid())}).stdout for g in found for x in g['hooks']]
     return any('"block"' in s for s in said)
 
+def tell():
+    """The commands. The real one needs some seconds for that."""
+    time.sleep(float(env.get('FAKE_THINK', 0)))
+    with open(home + '/asked-for-commands', 'a') as h: h.write(os.getcwd() + '\n')
+    known = [('compact', ['squeeze'], '[what to keep]', 'Free up context by summarizing the conversation so far'), ('clear', ['reset', 'new'], '', 'Start a new session with empty context'),
+             ('context', [], '', 'Show current context usage'), ('effort', [], '<low|high|max>', "Set the model's effort level"), ('model', [], '<model>', 'Set the AI model'),
+             ('config', ['settings'], 'key=value', 'Set a setting by key'), ('_inner', [], '', 'Not for people'), ('agents', [], '', '(removed) Ask Claude')]
+    known += [(f'job-{n:02}', [], '', f'Job number {n}') for n in range(1, 31)]
+    out({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': 'commands', 'response': {
+        'commands': [{'name': n, 'aliases': a, 'argumentHint': h, 'description': d, 'builtin': True} for n, a, h, d in known] + [{'name': 'my-skill', 'description': 'Something of mine. ' * 20}],
+        'models': [{'value': 'opus', 'displayName': 'Opus', 'description': 'For complex work'}, {'value': 'haiku', 'displayName': 'Haiku', 'description': 'Fast'}]}}})
+
 def json_lines():
+    global chat
     todo, busy, text, buf = [], 0, '', b''
     def done(): out({'type': 'result', 'subtype': 'success', 'session_id': chat}); status('idle')  # in this order, like the real one
     while True:
@@ -54,6 +67,7 @@ def json_lines():
             *got, buf = (buf + new).split(b'\n')
             for d in map(json.loads, got):
                 if d['type'] == 'user': todo.append(d['message']['content'][0]['text'])
+                elif d.get('request', {}).get('subtype') == 'initialize': tell()
                 elif d['type'] == 'control_request' and busy: busy = 0; write('user', '[Request interrupted by user]'); done()
                 elif d['type'] == 'control_response': busy = 0; write('assistant', 'You chose ' + ', '.join(d['response']['response']['updatedInput']['answers'].values())); done()
         if busy and (time.time() > busy or text.startswith('work') and os.path.exists(env['HOME'] + '/enough')):
@@ -68,6 +82,8 @@ def json_lines():
             done()
         if todo and not busy:
             text = todo.pop(0)
+            if text == '/clear':  # a new chat in the same process
+                chat = env.get('FAKE_NEXT', 'c1ea' + chat[4:]); status('idle'); out({'type': 'system', 'subtype': 'init', 'session_id': chat}); done(); continue
             if hook('UserPromptSubmit', prompt=text): done(); continue
             status('busy')
             write('user', text)
@@ -88,6 +104,7 @@ def screen():
                 if sys.stdin.readline().strip() != 'yes': leave(1)
                 h.seek(0); h.truncate(); h.write('{"skipDangerousModePermissionPrompt": true}')
     print(f'FAKE {name} {chat} in {os.getcwd()}', flush=True)
+    if args and args[-1][:1] == '/': print('BEGINS WITH', args[-1], flush=True)
     for line in map(str.strip, sys.stdin):
         if line == '/exit': return
         elif line == 'crash': leave(7)

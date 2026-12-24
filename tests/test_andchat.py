@@ -562,6 +562,116 @@ class OneChat(Phone):
         room.busy, room.hint = 0, ''; room.paint(); self.assertEqual((len(room.shown[0]), place('Chats')), (lines, chats))
         room.paint(['one', 'two']); self.assertEqual(len(room.shown[0]), lines - 2); room.paint(['more'] * 9); self.assertEqual(len(room.shown[0]), 5)
 
+    # the list of commands
+    def test_commands(self):
+        """"/" shows them all. Tap one or press ENTER to fill it in, once more to run it. The chat under the list comes back."""
+        p = self.andcode(A)
+        self.chat(A, *(x for n in range(20) for x in (f'you: question {n}', f'claude: answer {n}')), entry='sdk-cli')
+        self.open('aaaaaaaa', FAKE_THINK='1'); before = self.see('⇄ AndCode'); self.type('/'); self.see('Getting the commands'); s = self.see(' /clear')
+        self.assertIn(' /add-dir ', s); self.assertRegex(s, r'── 1-\d+ of 77 ──'); self.assertNotIn('_inner', s); self.assertNotIn('/agents', s); self.assertNotIn('answer 19', s)
+        self.type('co'); s = self.gone('/clear'); self.assertEqual(re.findall('^ (/[a-z]+)', s, re.M), ['/compact', '/context', '/config', '/copy']); self.assertIn('answer 17', s)
+        self.keys('Escape'); s = self.gone('/compact'); self.assertIn('❯ /co\n', s); self.assertIn('● answer 19', s); self.keys('C-u'); self.until(lambda: self.screen() == before, 'the same screen as before')
+        self.type('/squ'); self.see(' /compact (squeeze)'); self.keys('BSpace', 'BSpace', 'BSpace'); self.type('con'); self.gone('squeeze'); self.tap(' /context'); self.see('❯ /context'); self.tap(' /config'); self.see('❯ /config  key=value'); self.see("opens it in Claude Code's own")
+        self.keys('Up'); self.see('❯ /con\n'); self.tap(' /context'); s = self.see('tap it again'); self.assertNotIn('context"', self.saved()); time.sleep(0.8); self.tap(' /context'); self.see('● Answer to /context')
+        self.type('/comp\r'); self.see('❯ /compact  [what to keep]'); time.sleep(0.5); self.assertNotIn('compact', self.saved()); self.keys('Enter'); self.see('● Answer to /compact')
+        self.type('/context\r'); self.until(lambda: self.answers('/context') == 2, 'the second one at once'); self.until(lambda: p.shown()[-2:] == ['Answer to /context', 'success'], p.shown()); self.assertEqual(self.answers('/compact'), 1)
+        self.type('/workspace/x is broken\r'); self.see('● Answer to /workspace/x is broken')
+
+    def test_what_can_follow_a_command(self):
+        self.andcode(A)
+        self.open('aaaaaaaa'); self.see('⇄ AndCode'); self.type('/eff'); self.tap(' /effort'); s = self.see(' high'); self.assertIn('❯ /effort  <low|high|max>', s); self.assertIn('── Tap one ─', s)
+        self.tap(' high'); self.see('❯ /effort high'); self.keys('Enter'); self.see('● Answer to /effort high'); self.type('/model\r'); self.assertIn('Haiku · Fast', self.see(' haiku')); self.type('h\r'); self.see('❯ /model haiku'); self.keys('Enter'); self.see('● Answer to /model haiku')
+
+    def test_command_of_claude_codes_own_screen(self):
+        p = self.andcode(A)
+        self.open('aaaaaaaa'); self.see('⇄ AndCode'); self.type('/resu'); self.see(' /resume'); self.keys('Enter'); self.see("opens it in Claude Code's own"); self.keys('Enter'); self.see('BEGINS WITH /resume'); self.type('/exit\r'); self.see('CTRL+F')
+        p.write('work 60'); self.see('Running…'); self.type('/copy 2\r'); self.see('opens when Claude is done'); self.enough(); self.see('BEGINS WITH /copy 2'); self.type('/exit\r'); self.see('CTRL+F'); self.keys('C-f'); s = self.see('FAKE claude'); self.assertNotIn('BEGINS', s)
+        self.type('/exit\r'); self.see('CTRL+F'); self.type('/config a=b\r'); self.see('● Answer to /config a=b'); self.type('/exit\r'); self.see('LEFT 0'); self.assertNotIn('"/exit"', self.saved())
+
+    def test_swipe_in_the_list(self):
+        """It scrolls the list while that is open, and the chat otherwise."""
+        def tmux(what): return subprocess.run(['tmux', 'display-message', '-p', '-t', 'chat-aaaaaaaa', what], env=self.env, capture_output=True, text=True).stdout.strip()
+        self.open('aaaaaaaa'); self.see('● first answer'); self.type('/'); self.see(' /add-dir'); self.keys('Up'); s = self.see('/my-skill'); self.assertIn('-77 of 77', s); self.keys('Down'); self.see(' /add-dir')
+        self.type('\033[<65;9;9M' * 6); s = self.gone(' /add-dir'); self.assertRegex(s, '── 13-'); self.assertEqual(tmux('#{pane_in_mode}'), '0'); self.type('\033[<64;9;9M' * 9); self.see('── 1-')
+        self.type('\033[<65;9;9M' * 99); self.see('/my-skill')
+        self.tap('/my-skill', 2); self.see('❯ /my-skill'); s = self.see('of mine. Something'); self.assertGreater(len(re.findall('of mine', s)), 3, 'all about it'); time.sleep(0.6); self.assertEqual((tmux('#{pane_in_mode}'), 'my-skill"' in self.saved()), ('0', False), 'a double tap is one tap')
+        self.keys('C-u'); self.gone('/my-skill'); time.sleep(1.3); self.type('\033[<64;9;9M'); self.until(lambda: tmux('#{pane_in_mode}') == '1', 'tmux to scroll the chat')
+        self.type('/'); self.see(' /add-dir'); self.assertEqual(tmux('#{pane_in_mode}'), '0', 'back at the end')
+
+    def test_commands_are_asked_for_once(self):
+        """That takes some seconds and memory. Again only when something changed."""
+        def asked():
+            with open(self.home + '/.claude/asked-for-commands') as h: return len(h.readlines())
+        self.open('aaaaaaaa'); self.see('● first answer'); self.type('/'); self.see(' /clear'); self.type('comp'); self.see(' /compact'); self.assertEqual(asked(), 1); self.assertNotIn('00000000', self.cmd('list').stdout)
+        self.keys('C-u', 'C-q'); self.see('LEFT 0'); self.cmd('close', 'aaaaaaaa'); self.outer('kill-server'); self.open('aaaaaaaa'); self.see('● first answer'); self.type('/'); self.assertNotIn('Getting', self.see(' /clear')); time.sleep(1); self.assertEqual(asked(), 1)
+        self.keys('C-u', 'C-q'); self.see('LEFT 0'); self.cmd('close', 'aaaaaaaa'); self.outer('kill-server'); os.makedirs(self.home + '/.claude/commands'); self.open('aaaaaaaa'); self.see('● first answer'); self.type('/'); self.assertNotIn('Getting', self.see(' /clear')); self.until(lambda: asked() == 2, 'the new list')
+        self.until(lambda: len([p for p in self.started() if '--no-session-persistence' in running_as(p)]) == 0, 'that Claude to end')
+
+    def test_commands_without_an_answer(self):
+        """Claude does not tell them, or cannot start: what is known anyway is there."""
+        room = self.room(); room.write, room.w, room.h = lambda t: None, 48, 30
+        with unittest.mock.patch.dict(os.environ, PATH=self.work): room.put('/'); room.paint()
+        self.assertIn('/add-dir', room.shown[0][0][0]); self.assertIsNone(room.teller); room.key('\r'); self.assertEqual(room.text, '/add-dir ')
+
+    def test_clear_starts_a_new_chat(self):
+        """The same Claude goes on with it, so AndCode and the tab do too."""
+        p = self.andcode(A)
+        self.open('aaaaaaaa'); self.see('⇄ AndCode'); self.type('/clear\r'); s = self.see('This is a new chat'); self.assertNotIn('first answer', s); self.until(lambda: self.tabs() == ['chat-c1eaaaaa'], 'the tab with another name')
+        self.type('hello\r'); self.see('● Answer to hello'); self.until(lambda: p.shown()[-2:] == ['Answer to hello', 'success'], p.shown()); p.write('from andcode'); self.see('● Answer to from andcode'); self.assertNotIn('hello', self.saved())
+        with open(self.home + '/.config/andchat/args/c1ea' + A[4:]) as h: self.assertEqual(json.load(h), ['--permission-mode', 'acceptEdits'], 'the same settings')
+        self.keys('C-q'); self.see('LEFT 0'); self.assertEqual(len(glob.glob(self.home + '/.claude/sessions/*.json')), 1); self.assertIn('first question', self.cmd('list').stdout)
+        self.outer('kill-server'); self.open('c1eaaaaa'); self.see('❯ hello'); self.assertEqual(self.tabs(), ['chat-c1eaaaaa'])
+
+    def test_clear_without_andcode(self):
+        """Its Claude comes later, and has said nothing yet. It ends, and AndCode hears which chat it is now."""
+        os.unlink(self.home + '/.claude/settings.json')
+        self.open('aaaaaaaa'); self.see('● first answer'); self.type('work 60\r'); self.see('Running…'); p = self.andcode(A); self.see('⇄ AndCode'); self.enough(); self.see('● Answer to work 60')
+        self.type('/clear\r'); self.see('This is a new chat'); self.until(lambda: p.poll() is not None, "AndCode's Claude to end"); self.type('hello\r'); self.see('● Answer to hello')
+        with open(self.dir + '/andcode-0') as h: self.assertEqual(json.loads(h.read().split('\n')[-2]), {'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'c1ea' + A[4:]})
+
+    def test_commands_in_andcodes_terminal(self):
+        self.terminal('aaaaaaaa'); self.type('/\r'); s = self.see('Type one of them'); self.assertIn('/my-skill  Something', s); self.assertNotIn('/workflows', s); self.type('/comp\r'); self.see('/compact  Free up'); self.type('/resume\r'); self.see('works only in')
+        self.type('/compact\r'); self.see('● Answer to /compact'); self.assertEqual(self.saved().count('"text":"/'), 1); self.type('/exit\r'); self.see('LEFT 0')
+
+    def test_only_the_chat_stays_behind(self):
+        """Whatever comes and goes under it. A small terminal of our own follows what is written, on screens of many sizes."""
+        room, text = self.room(), re.compile(r'\033\[(\??)([0-9;]*)([A-Za-z])|\r|\n|([^\033\r\n]+)')
+        rows, y, x, h, plain = [''], 0, 0, 27, lambda t: re.sub(r'\033\[[0-9;]*[mK]', '', t).rstrip()
+        def write(t):
+            nonlocal rows, y, x
+            for m in text.finditer(t):
+                private, n, c, s = m.groups()
+                if s:
+                    self.assertLessEqual(x + len(s), room.w); row = rows[y].ljust(x); rows[y], x = row[:x] + s + row[x + len(s):], x + len(s)
+                elif m[0] == '\r': x = 0
+                elif m[0] == '\n':
+                    y += 1
+                    if y == len(rows): rows.append('')
+                elif c == 'A': y -= int(n); self.assertGreaterEqual(y, len(rows) - h, 'above the screen')
+                elif c == 'C': x += int(n)
+                elif c == 'J' and n: rows, y, x = [''], 0, 0
+                elif c in 'JK' and not private: rows[y] = rows[y][:x]; rows[y + 1:] = rows[y + 1:] if c == 'K' else []
+        def repaint(): room.above, room.shown, room.tail, room.under = 0, None, [], 0; write('\033[2J'); room.paint(list(chat))
+        room.write, room.repaint, room.loaded, known = write, repaint, time.time() + 999, [[f'job-{n:02}' + '-is-long' * (n % 5), [], '', 'About it ' * (n % 9), [], True] for n in range(40)]
+        room.commands = self.module('/andcode/andchat-room').every(known + [['effort', ['level'], '<low|high>', 'Level', [['low', ''], ['high', 'much']], True], ['compact', [], '[what]', 'Free up ' * 20, [], True]])
+        for seed in range(6):
+            r, chat, room.text, room.hint, room.busy, room.asks = random.Random(seed), [], '', '', 0, []
+            room.w, room.h = r.choice((30, 48, 56, 90)), h; repaint()
+            for step in range(200):
+                new, do = [], r.randrange(9)
+                if do < 2: new = [f'line {len(chat) + k}' for k in range(r.choice((1, 2, 5, 40)))]; chat += new
+                elif do == 2: room.text = r.choice(('', '/', '/j', '/job-0', '/co', '/compact ', '/effort ', '/zzz', 'hello ' * 30, '/x\ny')); room.cur = len(room.text)
+                elif do == 3: room.busy, room.since = r.choice((0, 'busy')), time.time(); room.chat.steps = {k: ('Bash', {'command': 'x'}, time.time()) for k in range(r.randrange(3))}
+                elif do == 4: room.say('A note ' * r.randrange(20))
+                elif do == 5: room.asks = [] if room.asks else [('r', 'AskUserQuestion', {'questions': [{'question': 'Which one?', 'options': [{'label': 'Option'}] * r.randrange(1, 6)}]})]
+                elif do == 6:  # the keyboard opens or closes: like tmux, first the lines under the cursor go, then those at the top
+                    was, h = h, r.choice((12, 15, 27, 53)); del rows[max(h, y + 1, len(rows) - max(0, was - h)):]
+                    with unittest.mock.patch('os.get_terminal_size', lambda *_: (room.w, h)): room.resized()
+                elif room.found: room.key(r.choice(('\033[A', '\033[B', '\033[<A', '\033[<B', '\t', '\033'))) if do == 7 else room.fill(r.randrange(len(room.found)))
+                room.paint(new)
+                want = [plain(l) for l in chat[:len(chat) - room.under] + [l for l, _ in room.shown[0]]]
+                self.assertEqual([l.rstrip() for l in rows], want, (seed, step)); self.assertEqual(y, len(chat) - room.under + room.above); self.assertLessEqual(len(room.shown[0]), h)
+
     def test_terminal_chat_goes_to_andcode(self):
         """A chat from a terminal is in Claude Code's own screen, until you write in it in AndCode."""
         self.chat(B, 'you: from a terminal')
@@ -707,6 +817,11 @@ def answers(port):
     try:
         with socket.create_connection(('127.0.0.1', port), 2) as s: return True
     except OSError: return False
+
+def running_as(pid):
+    try:
+        with open(f'/proc/{pid}/cmdline') as h: return h.read()
+    except OSError: return ''
 
 def running(pid):
     try:
