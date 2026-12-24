@@ -1005,6 +1005,7 @@ class Room:
         self.w, self.h = os.get_terminal_size()
         self.items.clear()
         self.items += self.chat.recent(60)
+        self.tab('set-option', '@view', '1')  # see attach() in andchat
         self.write('\033[?2004h')
         self.repaint()
 
@@ -1014,6 +1015,7 @@ class Room:
             self.write(f'\033[?2004l\033[{max(0, len(self.shown[0]) - self.above) if self.shown else 1}B\r\n')
             termios.tcsetattr(0, termios.TCSADRAIN, self.modes)
             self.modes = None
+            self.tab('set-option', '-u', '@view')
 
     def write(self, t):
         data = t.encode('utf-8', 'replace')

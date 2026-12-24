@@ -361,8 +361,11 @@ class Opening(Phone):
 
     def test_taps_in_a_program_that_wants_them(self):
         """They all get there, also the second one of two quick taps."""
-        self.codex(X, ('user', 'a question'))
-        self.open('9d718957'); self.see('FAKE codex'); self.type('mouse\r'); self.see('MOUSE'); self.tap('MOUSE', 2); self.until(lambda: len(re.findall(r'<0;\d+;\d+M', self.screen())) == 2, 'two taps')
+        self.codex(X, ('user', 'a question')); self.chat(A, 'you: from a terminal'); self.chat(B, 'you: a question', entry='sdk-cli')
+        def two_taps(): self.type('mouse\r'); self.see('MOUSE'); self.tap('MOUSE', 2); self.until(lambda: len(re.findall(r'<0;\d+;\d+M', self.screen())) == 2, 'two taps')
+        self.open('9d718957'); self.see('FAKE codex'); two_taps(); self.outer('kill-server')
+        self.open('aaaaaaaa'); self.see('FAKE claude'); two_taps(); self.outer('kill-server')  # Claude Code's own screen
+        self.open('bbbbbbbb'); self.tap('Claude Code '); self.see('FAKE claude'); two_taps()
 
     def test_close_key(self):
         self.chat(A, 'you: a question')

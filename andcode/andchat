@@ -523,14 +523,13 @@ def attach(tab, title):
         does += ['bind-key', '-n', 'C-q', 'if-shell', '-F', '#{@andchat}', 'detach-client', 'send-keys C-q', ';',
                  'bind-key', '-n', 'MouseDown1StatusLeft', 'if-shell', '-F', '#{@andchat}', 'detach-client', ';',
                  'bind-key', '-n', 'MouseDown1StatusRight', 'if-shell', '-F', '#{@full}', "run-shell -b 'kill -USR2 #{@full}'", ';']
-        # The chat view of andchat-room has buttons. It gets told where you tap, and handles that in tap(). It does not ask for the
-        # mouse itself, because then you could not scroll back and select text as in every other tab.
-        view = '#{&&:#{m:*andchat-room*,#{pane_start_command}},#{!:#{@full}}}'
+        # @view: this tab shows the chat view of andchat-room, which has buttons. It gets told where you tap, and handles that in tap().
+        # It does not ask for the mouse itself, because then you could not scroll back and select text as in every other tab.
         tap = "run-shell -t = -C \"send-keys -t '#{pane_id}' -l '\033[<#{mouse_x};#{mouse_y};#{cursor_y}M'\""
-        does += ['bind-key', '-n', 'MouseDown1Pane', 'if-shell', '-F', '-t', '=', view, 'select-pane -t = ; ' + tap, 'select-pane -t = ; send-keys -M', ';',
-                 'bind-key', '-n', 'SecondClick1Pane', 'if-shell', '-F', '-t', '=', view, tap, 'send-keys -M', ';',
+        does += ['bind-key', '-n', 'MouseDown1Pane', 'if-shell', '-F', '-t', '=', '#{@view}', 'select-pane -t = ; ' + tap, 'select-pane -t = ; send-keys -M', ';',
+                 'bind-key', '-n', 'SecondClick1Pane', 'if-shell', '-F', '-t', '=', '#{@view}', tap, 'send-keys -M', ';',
                  # What tmux does anyway, copy the word, but not for the buttons: those are under the line where you type.
-                 'bind-key', '-n', 'DoubleClick1Pane', 'if-shell', '-F', '-t', '=', '#{&&:' + view + ',#{e|>=:#{mouse_y},#{cursor_y}}}', '',
+                 'bind-key', '-n', 'DoubleClick1Pane', 'if-shell', '-F', '-t', '=', '#{&&:#{@view},#{e|>=:#{mouse_y},#{cursor_y}}}', '',
                  "select-pane -t = ; if-shell -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' { send-keys -M } { copy-mode -H ; send-keys -X select-word ; run-shell -d 0.3 ; send-keys -X copy-pipe-and-cancel }", ';']
     inside = os.environ.get('TMUX')
     r = subprocess.run(['tmux', '-u', *does, 'switch-client' if inside else 'attach-session', '-t', '=' + tab], stderr=subprocess.PIPE, text=True)
