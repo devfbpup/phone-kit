@@ -36,7 +36,7 @@ def write(who, content):
 def hook(event, **more):
     """Run the hooks for an event. True if one of them holds the message back."""
     try:
-        with open(home + '/settings.json') as h: found = json.load(h)['hooks'].get(event, [])
+        with open(home + '/settings.json') as h: found = json.load(h).get('hooks', {}).get(event, [])
     except OSError: return False
     given = json.dumps({'session_id': chat, 'transcript_path': f'{home}/projects/fake/{chat}.jsonl', 'hook_event_name': event, **more}, separators=(',', ':'))
     said = [subprocess.run(['sh', '-c', x['command']], input=given, text=True, stdout=subprocess.PIPE, env={**env, 'CLAUDE_PID': str(os.getpid())}).stdout for g in found for x in g['hooks']]
@@ -78,12 +78,25 @@ def json_lines():
 
 def screen():
     global chat
+    if 'bypassPermissions' in args:  # Claude Code asks that once
+        with open(home + '/settings.json', 'a+') as h:
+            h.seek(0)
+            if 'skipDangerousModePermissionPrompt' not in h.read():
+                print('WARNING: Bypass Permissions mode', flush=True)
+                if sys.stdin.readline().strip() != 'yes': leave(1)
+                h.seek(0); h.truncate(); h.write('{"skipDangerousModePermissionPrompt": true}')
     print(f'FAKE {name} {chat} in {os.getcwd()}', flush=True)
     for line in map(str.strip, sys.stdin):
         if line == '/exit': return
         elif line == 'crash': leave(7)
+        elif line == 'mouse': print('\033[?1000h\033[?1006hMOUSE', flush=True)
         elif line.startswith('/switch '): chat = line[8:]; status('idle'); print('NOW', chat, flush=True)
-        elif line: write('user', line); write('assistant', 'Answer to ' + line); print('SAID', line, flush=True)
+        elif line:
+            write('user', line)
+            if line == 'work':
+                status('busy')
+                while not os.path.exists(env['HOME'] + '/enough'): time.sleep(0.1)
+            write('assistant', 'Answer to ' + line); print('SAID', line, flush=True); status('idle')
 
 for s in (signal.SIGTERM, signal.SIGHUP): signal.signal(s, lambda *_: leave(143))
 status(env.get('FAKE_STATUS', 'idle'))

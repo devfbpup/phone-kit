@@ -14,9 +14,13 @@
   andchat update        get the newest version
 
 Claude chats are one chat everywhere: write here or in AndCode's chat screen, both show everything live.
-In a chat: tap "‹ Chats" at the top or press Ctrl+Q to come back to the list. The chat keeps running.
-In a Claude chat: Ctrl+J starts a new line, Esc twice stops Claude, Ctrl+F opens Claude Code's own screen (/exit goes back).
-In the list: Enter opens, Tab shows or hides the preview, Ctrl+X closes a chat, Esc goes back.
+In a chat: tap "‹ Chats" at the top to come back to the list. The chat keeps running.
+In a Claude chat: tap the colored buttons at the bottom, or press the keys next to them. CTRL+F means: tap CTRL, then F.
+  Stop          stops Claude (tap it twice)
+  Claude Code   opens Claude Code's own screen with all of its menus. "✕ Claude Code" at the top closes it again.
+  Chats         goes back to the list
+Also: CTRL+J starts a new line.
+In the list: ENTER opens, TAB shows or hides the preview, CTRL+X closes a chat, ESC goes back.
 """
 import os, signal
 if __name__ == '__main__': signal.signal(signal.SIGINT, lambda *_: os._exit(130))  # Ctrl+C while this is still starting
@@ -510,12 +514,24 @@ def attach(tab, title):
     """Show a tab in this terminal, with a line on top that has a button back to the list."""
     does = ['set-option', '-s', 'terminal-features[90]', 'xterm*:RGB', ';']  # all colors, not only 256
     if re.match('(chat|codex|opencode)-', tab):
-        bar = '#[range=left,bg=colour25,fg=colour231,bold] ‹ Chats #[norange,default] #{?@title,#{@title},#{?#{==:#{pane_title},#{host}},New chat,#{pane_title}}}'
+        # @full: Claude Code's own screen was opened from the chat view of andchat-room, whose process number this is.
+        bar = '#[range=left,bg=colour25,fg=colour231,bold] ‹ Chats #[norange,default] #{?@full,#[range=right#,bg=colour88#,fg=colour231#,bold] ✕ Claude Code #[norange#,default] ,}' \
+              '#{?@title,#{@title},#{?#{==:#{pane_title},#{host}},New chat,#{pane_title}}}'
         for k, v in {'@andchat': '1', '@title': title.replace('#', '##'), 'mouse': 'on', 'status': 'off' if os.path.exists(CONF + '/no-bar') else 'on',
                      'status-position': 'top', 'status-interval': '0', 'status-style': 'bg=colour236,fg=colour250', 'status-format[0]': bar}.items():
             does += ['set-option', '-t', f'={tab}:', k, v, ';']
         does += ['bind-key', '-n', 'C-q', 'if-shell', '-F', '#{@andchat}', 'detach-client', 'send-keys C-q', ';',
-                 'bind-key', '-n', 'MouseDown1StatusLeft', 'if-shell', '-F', '#{@andchat}', 'detach-client', ';']
+                 'bind-key', '-n', 'MouseDown1StatusLeft', 'if-shell', '-F', '#{@andchat}', 'detach-client', ';',
+                 'bind-key', '-n', 'MouseDown1StatusRight', 'if-shell', '-F', '#{@full}', "run-shell -b 'kill -USR2 #{@full}'", ';']
+        # The chat view of andchat-room has buttons. It gets told where you tap, and handles that in tap(). It does not ask for the
+        # mouse itself, because then you could not scroll back and select text as in every other tab.
+        view = '#{&&:#{m:*andchat-room*,#{pane_start_command}},#{!:#{@full}}}'
+        tap = "run-shell -t = -C \"send-keys -t '#{pane_id}' -l '\033[<#{mouse_x};#{mouse_y};#{cursor_y}M'\""
+        does += ['bind-key', '-n', 'MouseDown1Pane', 'if-shell', '-F', '-t', '=', view, 'select-pane -t = ; ' + tap, 'select-pane -t = ; send-keys -M', ';',
+                 'bind-key', '-n', 'SecondClick1Pane', 'if-shell', '-F', '-t', '=', view, tap, 'send-keys -M', ';',
+                 # What tmux does anyway, copy the word, but not for the buttons: those are under the line where you type.
+                 'bind-key', '-n', 'DoubleClick1Pane', 'if-shell', '-F', '-t', '=', '#{&&:' + view + ',#{e|>=:#{mouse_y},#{cursor_y}}}', '',
+                 "select-pane -t = ; if-shell -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' { send-keys -M } { copy-mode -H ; send-keys -X select-word ; run-shell -d 0.3 ; send-keys -X copy-pipe-and-cancel }", ';']
     inside = os.environ.get('TMUX')
     r = subprocess.run(['tmux', '-u', *does, 'switch-client' if inside else 'attach-session', '-t', '=' + tab], stderr=subprocess.PIPE, text=True)
     if r.returncode: return ask(f'tmux could not show the chat: {r.stderr.strip()}')

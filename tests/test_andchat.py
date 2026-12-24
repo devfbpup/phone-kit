@@ -124,10 +124,10 @@ class Phone(unittest.TestCase):
     def keys(self, *k): self.outer('send-keys', '-t', self.at, *k)
     def type(self, text): self.outer('send-keys', '-t', self.at, '-l', text)
 
-    def tap(self, text):
+    def tap(self, text, times=1):
         line, col = next((n, l.index(text)) for n, l in enumerate(self.see(text).split('\n'), 1) if text in l)
         time.sleep(0.2)
-        for end in 'Mm': self.type(f'\033[<0;{col + 2};{line}{end}')
+        self.type(''.join(f'\033[<0;{col + 2};{line}{end}' for end in 'Mm' * times))
 
     def tabs(self): return subprocess.run(['tmux', 'ls', '-F', '#{session_name}'], env=self.env, capture_output=True, text=True).stdout.split()
 
@@ -359,6 +359,11 @@ class Opening(Phone):
         self.open(); self.see('You ›'); self.keys('Enter'); s = self.see('Press Enter to go back')
         self.assertIn('No conversation found', s); self.keys('Enter'); self.see('Search:'); self.assertEqual(self.tabs(), [])
 
+    def test_taps_in_a_program_that_wants_them(self):
+        """They all get there, also the second one of two quick taps."""
+        self.codex(X, ('user', 'a question'))
+        self.open('9d718957'); self.see('FAKE codex'); self.type('mouse\r'); self.see('MOUSE'); self.tap('MOUSE', 2); self.until(lambda: len(re.findall(r'<0;\d+;\d+M', self.screen())) == 2, 'two taps')
+
     def test_close_key(self):
         self.chat(A, 'you: a question')
         self.open(); self.see('You ›'); self.keys('Enter'); self.see('FAKE claude'); self.keys('C-q'); self.see('open'); time.sleep(0.5)
@@ -422,6 +427,11 @@ class OneChat(Phone):
         """How often Claude answered this. Twice would mean that two of them were at work."""
         return self.saved().count(f'"Answer to {text}"')
 
+    def room(self):
+        """The program behind the tab, without a tab."""
+        m = self.module('/andcode/andchat-room')
+        with unittest.mock.patch.dict(os.environ, self.env): return m.Room(A)
+
     def enough(self):
         """Ends "work 60". So a test does not depend on how fast the phone is."""
         open(self.home + '/enough', 'w').close()
@@ -457,7 +467,7 @@ class OneChat(Phone):
 
     def test_stop_from_both_places(self):
         p = self.andcode(A)
-        self.open('aaaaaaaa'); self.see('⇄ AndCode'); p.write('work 60'); self.see('Running…'); self.keys('Escape'); self.see('Press Esc again'); self.keys('Escape'); self.see('Stopped. What should')
+        self.open('aaaaaaaa'); self.see('⇄ AndCode'); p.write('work 60'); self.see('Running…'); self.keys('Escape'); self.see('Really stop?'); self.keys('Escape'); self.see('Stopped. What should')
         self.until(lambda: '⏹ *You stopped Claude in the terminal.*' in p.shown(), p.shown()); self.assertIsNone(p.poll())
         p.write('work 61'); self.see('sleep 61'); self.type('not read yet\r'); time.sleep(1.2); p.kill(); p.wait()
         self.see('Press Enter to send it again'); self.keys('Enter'); self.see('● Answer to not read yet'); self.assertEqual(self.answers('not read yet'), 1)
@@ -468,7 +478,74 @@ class OneChat(Phone):
         self.until(lambda: p.shown() == ['> 💬 **You, in the terminal:** typed there', 'Answer to typed there', 'success'], p.shown())
         self.until(lambda: not glob.glob(self.home + '/.claude/sessions/*.away'), 'the file is back')
         p.write('from andcode'); self.see('● Answer to from andcode'); self.assertIn('❯ typed there', self.screen()); self.assertEqual([self.answers(x) for x in ('typed there', 'from andcode')], [1, 1])
-        self.keys('C-f'); self.see('FAKE claude'); self.type('/exit\r'); self.see('^F: Claude Code')
+        self.keys('C-f'); self.see('FAKE claude'); self.type('/exit\r'); self.see('CTRL+F')
+
+    def test_buttons(self):
+        """Everything that has a key can be tapped too."""
+        p = self.andcode(A)
+        self.open('aaaaaaaa'); self.see('⇄ AndCode'); self.assertNotIn('Stop', self.screen()); self.assertNotIn('✕', self.screen())
+        self.tap('Claude Code '); self.see('FAKE claude'); self.tap('✕ Claude Code'); self.see('CTRL+F'); self.gone('✕'); self.assertIsNone(p.poll())
+        p.write('work 60'); self.see('Running…'); self.tap('Stop '); self.see('Really stop?'); self.assertNotIn('Stopped', self.screen()); self.tap('Really stop?'); self.see('Stopped. What should')
+        self.tap('CTRL+Q'); self.see('LEFT 0'); self.assertEqual(self.tabs(), ['chat-aaaaaaaa'])
+
+    def test_quick_taps_and_scrolling(self):
+        """tmux reports the second of two quick taps in another way. And a finger that moves still scrolls back."""
+        def tmux(what): return subprocess.run(['tmux', 'display-message', '-p', '-t', 'chat-aaaaaaaa', what], env=self.env, capture_output=True, text=True).stdout.strip()
+        p = self.andcode(A)
+        self.open('aaaaaaaa', size=(48, 18)); self.see('⇄ AndCode'); p.write('work 60'); self.see('Running…'); self.tap('Stop ', 2); self.see('Stopped. What should'); time.sleep(0.6); self.assertEqual(tmux('#{pane_in_mode}'), '0', 'the button is not a word to copy')
+        for n in range(6): p.write(f'number {n}')
+        self.see('● Answer to number 5'); self.assertNotIn('first question\n', self.screen().split('\n', 1)[1])
+        for _ in range(9): self.type('\033[<64;9;9M')
+        self.see('❯ first question'); self.assertEqual(tmux('#{pane_in_mode}'), '1'); self.type('q'); self.see('CTRL+F')
+
+    def test_a_finger_is_not_exact(self):
+        room = self.room()
+        room.key, room.shown, room.above = unittest.mock.Mock(), ([('? Sure?', ()), ('1 Yes', ((0, 9, '1'),)), ('❯ ', ()), ('──', ()), ('Stop', ((2, 9, 'stop'),))], (2, 2)), 2
+        for x, y in ((5, 9), (5, 5), (1, 14), (99, 14), (5, 20), (5, 12)): room.tap(x, y, 12)
+        room.key.assert_not_called(); self.assertEqual(room.text, '')  # next to an answer is no answer
+        room.tap(5, 13, 12); room.tap(5, 14, 12); room.tap(5, 15, 12); self.assertEqual(room.key.call_args_list, [unittest.mock.call('stop')] * 3)
+
+    def test_typed_name_of_a_key(self):
+        self.open('aaaaaaaa'); self.see('● first answer'); self.type('^F\r'); self.see('FAKE claude'); self.type('/exit\r'); self.see('CTRL+F'); self.type('ctrl + q\r'); self.see('LEFT 0'); self.assertNotIn('^F', self.saved())
+
+    def test_own_screen_waits_until_claude_is_done(self):
+        p = self.andcode(A)
+        self.open('aaaaaaaa'); self.see('⇄ AndCode'); p.write('work 60'); self.see('Running…'); self.keys('C-f'); self.see('opens when Claude is done'); time.sleep(1.1); self.keys('C-f'); self.gone('opens when')
+        self.tap('Claude Code ', 2); self.see('opens when'); time.sleep(1.5); self.assertIn('opens when', self.screen(), 'a double tap is one tap'); self.type('x'); self.gone('opens when'); self.keys('BSpace', 'C-f'); self.see('opens when'); self.enough(); self.see('FAKE claude'); self.assertEqual(self.answers('work 60'), 1)
+        os.unlink(self.home + '/enough'); self.type('work\r'); self.until(lambda: '"work"' in self.saved(), 'the work to begin'); time.sleep(0.5); self.tap('✕ Claude Code'); self.see('This closes when it is done'); self.assertIn('FAKE claude', self.screen())
+        self.enough(); self.see('● Answer to work'); self.see('CTRL+F'); self.assertEqual(self.answers('work'), 1)
+
+    def test_own_screen_that_does_not_open(self):
+        """The screen would only blink then, so it has to say why."""
+        i = 'dead' + A[4:]
+        self.chat(i, 'you: broken chat', entry='sdk-cli')
+        self.open('deadaaaa'); self.see('CTRL+F'); self.keys('C-f'); s = self.see('stopped with an error (1)'); self.assertIn('No conversation found', ' '.join(s.split())); self.assertIn('❯ broken chat', s)
+
+    def test_question_of_the_first_time(self):
+        os.makedirs(self.home + '/.config/andchat/args')
+        with open(f'{self.home}/.config/andchat/args/{A}', 'w') as h: h.write('["--permission-mode", "bypassPermissions"]')
+        self.open('aaaaaaaa'); self.see('● first answer'); self.keys('C-f'); s = self.see('WARNING'); self.assertIn('asks this only once', s); self.type('no\r'); self.assertIn('"Yes, I accept"', ' '.join(self.see('Not opened').split()))
+        self.keys('C-f'); self.see('WARNING'); self.type('yes\r'); self.see('FAKE claude'); self.type('/exit\r'); self.see('CTRL+F'); self.assertNotIn('Not opened', self.screen())
+        self.keys('C-f'); s = self.see('FAKE claude'); self.assertNotIn('only once', s)
+
+    def test_nothing_blinks(self):
+        """Only what changed is written, over what was there. A line that is cleared first blinks."""
+        room, sent = self.room(), []
+        room.write, room.busy, room.since = sent.append, 'busy', time.time()
+        room.paint(); room.paint(); room.since -= 5; room.paint(); room.say('A note'); room.paint(); room.paint(['a new line'])
+        self.assertEqual(len(sent), 4); self.assertIn('CTRL+F', sent[0]); self.assertIn('Working', sent[1]); self.assertNotIn('CTRL+F', sent[1]); self.assertIn('A note', sent[2]); self.assertIn('a new line', sent[3])
+        for t in sent: self.assertNotIn('\033[2K', t); self.assertNotIn('\033[J', t[:-40])
+
+    def test_buttons_stay_where_they_are(self):
+        """Also when Claude is done, or when a note goes away. Else you would tap the wrong one."""
+        room = self.room()
+        room.write, room.h = lambda t: None, 30
+        def place(name): return next((len(room.shown[0]) - n, l.index(name)) for n, (l, _) in enumerate(room.shown[0]) if name in l)
+        room.paint(); chats = place('Chats')
+        room.busy, room.since = 'busy', time.time(); room.say('A note'); room.paint(); lines = len(room.shown[0]); self.assertEqual(place('Chats'), chats)
+        room.esc = time.time(); room.paint(); self.assertEqual((len(room.shown[0]), place('Chats')), (lines, chats)); self.assertIn('Really stop?', room.shown[0][-1][0])
+        room.busy, room.hint = 0, ''; room.paint(); self.assertEqual((len(room.shown[0]), place('Chats')), (lines, chats))
+        room.paint(['one', 'two']); self.assertEqual(len(room.shown[0]), lines - 2); room.paint(['more'] * 9); self.assertEqual(len(room.shown[0]), 5)
 
     def test_terminal_chat_goes_to_andcode(self):
         """A chat from a terminal is in Claude Code's own screen, until you write in it in AndCode."""
@@ -478,9 +555,7 @@ class OneChat(Phone):
 
     def test_messages_that_waited_long(self):
         """Claude reads all of them at once and is done by then. AndCode has to get every one."""
-        m = self.module('/andcode/andchat-room')
-        with unittest.mock.patch.dict(os.environ, self.env): room = m.Room(A)
-        shown = []
+        room, shown = self.room(), []
         room.chat.path = f'{self.home}/.claude/projects/fake/{A}.jsonl'; room.chat.recent(9)
         room.app, room.busy, room.sent = {'pid': 0}, 'busy', [(t, time.time() - 60, False) for t in ('one', 'two', 'three')]
         room.look = lambda: (setattr(room, 'busy', 0), room.idle()); room.to_app = lambda *lines: shown.extend(lines) or True
@@ -489,8 +564,8 @@ class OneChat(Phone):
         self.assertEqual([d['message']['content'][0]['text'].split(':** ')[1] for d in shown[:-1]], ['one', 'two\n> three']); self.assertEqual(shown[-1]['type'], 'result'); self.assertEqual(room.sent, [])
 
     def test_question(self):
-        self.open('aaaaaaaa'); self.see('● first answer'); self.type('ask\r'); s = self.see('Type a number'); self.assertIn('? Which color?', s); self.assertIn('2  Blue  cold', s)
-        time.sleep(0.8); self.type('2\r'); self.see('● You chose Blue')
+        self.open('aaaaaaaa'); self.see('● first answer'); self.type('ask\r'); s = self.see('Tap an answer'); self.assertIn('? Which color?', s); self.assertIn('2  Blue  cold', s)
+        time.sleep(0.8); self.type('2\r'); self.see('● You chose Blue'); self.type('ask\r'); self.see('Tap an answer'); time.sleep(0.8); self.tap('Red'); self.see('● You chose Red')
 
     def test_andcodes_terminal(self):
         """That one cannot show a full screen: the same thing line by line."""
@@ -536,7 +611,7 @@ class OneChat(Phone):
         self.at = 'o'; self.type('alone now\r'); self.see('● Answer to alone now'); self.assertEqual([self.answers(x) for x in ('typed meanwhile', 'alone now')], [1, 1])
 
     def test_question_in_the_second_window(self):
-        self.open('aaaaaaaa'); self.see('● first answer'); self.type('ask\r'); self.see('Type a number')
+        self.open('aaaaaaaa'); self.see('● first answer'); self.type('ask\r'); self.see('Tap an answer')
         self.terminal('aaaaaaaa'); s = self.see('Which color?'); self.assertIn('2  Blue', s); self.type('2\r'); self.see('● You chose Blue')
         self.at = 'o'; self.see('● You chose Blue'); self.assertNotIn('Which color', self.screen())
 
@@ -544,7 +619,7 @@ class OneChat(Phone):
         """What you type in the second one closes Claude Code's own screen, so there is still only one Claude."""
         self.open('aaaaaaaa'); self.see('● first answer'); self.keys('C-f'); self.see('FAKE claude'); self.type('own screen\r'); self.see('SAID own screen')
         self.terminal('aaaaaaaa'); self.type('from the second\r'); self.see('● Answer to from the second'); self.assertEqual(len(glob.glob(self.home + '/.claude/sessions/*.json')), 1)
-        self.at = 'o'; self.assertIn('❯ own screen', self.see('● Answer to from the second')); self.see('^F: Claude Code')
+        self.at = 'o'; self.assertIn('❯ own screen', self.see('● Answer to from the second')); self.see('CTRL+F')
 
     def test_terminal_button(self):
         self.chat(B, 'you: an older chat', age=900)

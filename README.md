@@ -33,12 +33,19 @@ the other answer closes Claude.
 | `andchat update` | get the newest version |
 | `andchat help` | everything else |
 
-- **Back to the list:** tap **‹ Chats** at the top, or press Ctrl+Q. The chat keeps running.
+- **Back to the list:** tap **‹ Chats** at the top, or press CTRL+Q. The chat keeps running.
 - **Keyboard:** use the keyboard button in Termux's bottom row. Tapping the chat does not open it.
-- **In a Claude chat:** type at the bottom and press Enter. Ctrl+J starts a new line, Esc twice stops Claude. It is fine to
-  write while Claude is working, and to switch between AndCode and the terminal at any moment.
-- **Claude Code's own screen**, with all of its menus: press Ctrl+F in a Claude chat. AndCode keeps showing what happens.
-  `/exit` goes back. New chats that you start in the terminal begin with this screen.
+- **In a Claude chat:** type at the bottom and press ENTER. CTRL+J starts a new line. It is fine to write while Claude is
+  working, and to switch between AndCode and the terminal at any moment.
+- **Buttons:** tap the colored buttons at the bottom, or press the keys next to them. `CTRL+F` means: tap CTRL in Termux's
+  bottom row, then F.
+  - **Stop** stops Claude. It takes two taps, so a slip of the finger does nothing.
+  - **Claude Code** opens Claude Code's own screen, with all of its menus. While Claude is working, it opens as soon as Claude
+    is done. AndCode keeps showing what happens. **✕ Claude Code** at the top closes it, and so does `/exit`.
+  - When Claude asks you something, tap an answer.
+- **"Bypass Permissions mode":** Claude Code asks about this once in its own screen, if AndCode lets Claude work without asking
+  you. "Yes, I accept" (press ↓, then ENTER) opens the screen, "No, exit" goes back.
+- **New chats** that you start in the terminal begin with Claude Code's own screen.
 - **AndCode's Terminal button** shows the chat used last, live, line by line. Type a message there and press Enter; Ctrl+C goes
   to the command line. A Codex or OpenCode chat is view only there.
 

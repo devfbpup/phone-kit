@@ -7,7 +7,7 @@ chat screen shows everything too, because it is AndCode's own Claude that answer
 
 Who answers:  app    AndCode's Claude process of this chat, as long as it runs
               own    a Claude process of this program, when you write here and AndCode has none
-              full   Claude Code's own screen (Ctrl+F), in this same tab
+              full   Claude Code's own screen (the button "Claude Code"), in this same tab
 AndCode can have a Claude process while "own" or "full" answers. That one does not know the end of the chat (it is "stale"),
 so it must not answer. It only carries messages then: a hook passes on what you write in AndCode, and this program shows
 AndCode everything that happens here.
@@ -31,6 +31,7 @@ MISSED = A.CONF + '/missed'  # per chat: from which place in the file AndCode's 
 OFF, BOLD, DIM, ITALIC = '\033[0m', '\033[1m', '\033[2m', '\033[3m'
 GREEN, RED, ORANGE, CODE = '\033[38;5;71m', '\033[38;5;204m', '\033[38;5;173m', '\033[38;5;147m'
 YOU, OUT, IN = '\033[48;5;237m\033[38;5;255m', '\033[48;5;52m\033[38;5;255m', '\033[48;5;22m\033[38;5;255m'
+BUTTON, STOP = '\033[48;5;25m\033[38;5;231m\033[1m', '\033[48;5;88m\033[38;5;231m\033[1m'  # blue like the one in the line at the top
 
 
 # ---- text on the screen ----
@@ -52,6 +53,10 @@ def cut(t, w):
         if used > w: break
         n += 1
     return t[:n] + '…'
+
+def over(t, w):
+    """A line that is written over the one that was there. To clear that one first would make the screen blink."""
+    return t + OFF + ('' if '\033[K' in t or size(re.sub(r'\033\[[0-9;]*m', '', t)) >= w else '\033[K')
 
 def flow(parts, w, hang=0, hard=False):
     """Wrap [(text, color)] at w columns, between words if possible. Lines after the first are indented by hang."""
@@ -438,6 +443,9 @@ class Room:
         self.above, self.shown, self.hint, self.until = 0, None, '', 0
         self.asks, self.answers = [], {}            # questions of Claude that wait for you
         self.asked, self.draft = 0, ''              # since when, and what you were typing when the question came
+        self.wish = 0                               # since when should Claude Code's own screen open as soon as Claude is done?
+        self.asked_first = False                    # did it begin with a question? See asks_first()
+        self.back = 0                               # you tapped "✕ Claude Code" at the top: 1, and 2 after we said that it has to wait
         self.done = self.told = self.looked = self.watched = self.finished = 0
         self.w, self.h = 80, 24
         self.decode = codecs.getincrementaldecoder('utf-8')('replace').decode
@@ -448,6 +456,12 @@ class Room:
         self.left = False                           # Ctrl+C was pressed, or the tab was closed
 
     def leave(self, *_): self.left = True           # not as an exception, because that can get lost at a bad moment
+
+    def go_back(self, *_): self.back = self.back or 1
+
+    def tab(self, do, *more):
+        """Tell or ask tmux something about this tab."""
+        return A.tmux(do, '-t', os.environ['TMUX_PANE'], *more).stdout.strip() if 'TMUX_PANE' in os.environ else ''
 
     # -- processes --
 
@@ -464,7 +478,7 @@ class Room:
             elif (p['pid'] == (self.app or {}).get('pid') or A.by_app(p)) and (not app or p.get('startedAt', 0) > app.get('startedAt', 0)): app = p
         if self.hidden:
             if not app and self.app and A.stat(self.app['pid']): app = self.app
-            if state and time.time() - state.get('startedAt', 0) / 1000 > 4 or not app or time.time() - self.hidden[1] > 40: self.unhide()
+            if state and time.time() - state.get('startedAt', 0) / 1000 > 4 or not app or time.time() > self.hidden[1]: self.unhide()
         if (app or {}).get('pid') != (self.app or {}).get('pid'):
             if not app: self.lost()
             self.seen, self.checked = time.time(), False
@@ -477,9 +491,9 @@ class Room:
         if app and app['pid'] != self.stale and not self.full and not self.own: state = app
         word = (state or {}).get('status')
         if word in ('busy', 'waiting') and not self.busy: self.since = min(time.time(), state.get('statusUpdatedAt', 0) / 1000 or time.time())
-        if self.needed() != self.keep and 'TMUX_PANE' in os.environ:  # see close() in andchat
+        if self.needed() != self.keep:  # see close() in andchat
             self.keep = not self.keep
-            A.tmux('set-option', '-t', os.environ['TMUX_PANE'], '@keep', '1' if self.keep else '')
+            self.tab('set-option', '@keep', '1' if self.keep else '')
         was, self.busy = self.busy, word if word in ('busy', 'waiting') else 'busy' if self.sent and time.time() - self.sent[-1][1] < 8 else 0
         if was and not self.busy: self.idle()
 
@@ -534,7 +548,7 @@ class Room:
         file = f"{A.CLAUDE}/sessions/{self.app['pid']}.json"
         try: os.rename(file, file + '.away')
         except OSError: return
-        self.hidden = file, time.time()
+        self.hidden = file, time.time() + (600 if self.asked_first else 40)
 
     def unhide(self):
         if not self.hidden: return
@@ -621,7 +635,6 @@ class Room:
         elif self.stale or time.time() - self.told < 3: self.done = time.time() + 0.6
         self.stopped = False
         if self.full and self.queue: self.end_full()
-        self.shown = None
 
     def pass_on(self, text):
         """A message that you wrote in AndCode, while its process is stale."""
@@ -663,7 +676,7 @@ class Room:
         if not self.door: return ask_room(self.id, {'do': 'stop'})
         q = json.dumps({'type': 'control_request', 'request_id': f'andchat-{time.time()}', 'request': {'subtype': 'interrupt'}}) + '\n'
         try:
-            if self.full: A.tmux('send-keys', '-t', os.environ.get('TMUX_PANE', ''), 'Escape')
+            if self.full: self.tab('send-keys', 'Escape')
             elif self.own: self.tell(q)
             elif self.app: pipe(self.app['pid'], 0, q)
         except OSError: return
@@ -706,14 +719,17 @@ class Room:
         if (asks, answers) == (self.asks, self.answers): return
         if asks and not self.asks: self.draft, self.text, self.cur, self.asked = self.text, '', 0, time.time()
         self.asks, self.answers = asks, answers
-        if asks and A.PLAIN: print('\n'.join([''] + self.asking(self.w)), flush=True)
+        if asks and A.PLAIN: print('\n'.join([''] + [l for l, _ in self.asking(self.w)]), flush=True)
 
     def asking(self, w):
-        """The lines of the question that waits for you."""
-        q = self.question()
-        out = [''] + [BOLD + l + OFF for l in flow([('? ' + q[0], '')], w, 2)]
-        for n, (label, more) in enumerate(q[1], 1): out += flow([(f' {n}  ', ORANGE), (label, BOLD), (f'  {more}' if more else '', DIM)], w, 4)
-        return out + [f"{DIM} Type {'one or more numbers' if q[2] else 'a number'}, or your own answer.{OFF}"]
+        """The question that waits for you, as lines for area()."""
+        ask, options, many = self.question()
+        out = [('', ())] + [(BOLD + l + OFF, ()) for l in flow([('? ' + ask, '')], w, 2)]
+        for n, (label, more) in enumerate(options, 1):
+            out += [(l, ((0, w, str(n)),)) for l in flow([(f' {n} ', BUTTON), (' ', ''), (label, BOLD), (f'  {more}' if more else '', DIM)], w, 4)]
+        do = f"Type {'one or more numbers' if many else 'a number'}, or your own answer." if A.PLAIN else \
+            f"Tap {'one or more and press ENTER' if many else 'an answer'}, or type your own."
+        return out + [(f' {DIM}{l}{OFF}', ()) for l in flow([(do, '')], w - 1)]
 
     def question(self):
         """The question that waits for you: its text, the answers to choose from, and if more than one is possible."""
@@ -730,7 +746,7 @@ class Room:
         pick = ', '.join(options[x - 1][0] for x in n) if n and all(0 < x <= len(options) for x in n) and (many or len(n) == 1) else text
         if tool == 'AskUserQuestion':
             self.answers[ask] = pick
-            if any(q.get('question') not in self.answers for q in what.get('questions', [])): return A.PLAIN and print('\n'.join(self.asking(self.w)))
+            if any(q.get('question') not in self.answers for q in what.get('questions', [])): return A.PLAIN and print('\n'.join(l for l, _ in self.asking(self.w)))
             r = {'behavior': 'allow', 'updatedInput': {**what, 'answers': self.answers}}
         elif pick.lower() in ('yes', 'y'): r = {'behavior': 'allow', 'updatedInput': what}
         else: r = {'behavior': 'deny', 'message': 'The user said no.' if pick.lower() in ('no', 'n') else pick}
@@ -837,7 +853,7 @@ class Room:
     def watched_by(self):
         """Is this tab on someone's screen?"""
         self.watched = time.time()
-        return not os.environ.get('TMUX') or A.tmux('display-message', '-p', '-t', os.environ['TMUX_PANE'], '#{session_attached}').stdout.strip() != '0'
+        return self.tab('display-message', '-p', '#{session_attached}') != '0'
 
     def run(self):
         plain = A.PLAIN
@@ -872,6 +888,10 @@ class Room:
             if self.queue and not self.full:
                 for t in self.queue: self.write_own(t)
                 self.queue = []
+            if self.full and self.back: self.close_full()
+            if self.wish and not self.busy and not self.sent and time.time() - self.finished > 2:  # its last words are in the chat file by then
+                self.wish = 0
+                if self.watched_by(): self.open_full()
             if self.full: continue
             if self.own and not self.busy and not self.sent and time.time() - self.finished > (300 if self.stale else 900):
                 self.let_go()  # free the memory: the next message, here or in AndCode, starts a new one
@@ -884,17 +904,51 @@ class Room:
 
     # -- Claude Code's own screen --
 
+    def open_full(self):
+        """You want Claude Code's own screen: now, or as soon as Claude is done."""
+        self.look()  # it can have finished just now
+        if self.wish: self.wish *= time.time() - self.wish < 1  # tapped again: you do not want it any more. Or it was a double tap.
+        elif not self.door: self.say("Not now: AndCode's Terminal has this chat open too.")
+        elif self.app and self.app['pid'] != self.stale and carries(self.app) and not hooked(self.app):
+            self.say('Not in this chat: its Claude in AndCode carries this connection. Restart AndCode, then it works.', 15)
+        elif self.busy: self.wish, self.hint = time.time(), ''
+        else: self.start_full()
+
+    def close_full(self):
+        """You tapped "✕ Claude Code" at the top."""
+        self.look()
+        if not self.busy: self.end_full()
+        elif self.back == 1:
+            self.back = 2
+            self.tab('display-message', '-d', '5000', 'Claude is working. This closes when it is done.')
+
+    def asks_first(self):
+        """Claude Code wants to hear once in its own screen that it may work without asking you, which is how AndCode runs it."""
+        if not {'bypassPermissions', '--dangerously-skip-permissions'} & set(self.settings()): return False
+        for f in (A.CLAUDE + '/settings.json', A.CLAUDE + '/.claude.json', A.HOME + '/.claude.json'):
+            try:
+                with open(f) as h:
+                    if re.search(r'"(bypassPermissionsModeAccepted|skipDangerousModePermissionPrompt)":\s*true', h.read()): return False
+            except OSError: pass
+        return True
+
     def start_full(self):
         self.look()
         if self.busy: return
         self.leave_screen()
-        if not self.how: self.write('\r\n'.join(['', *flow([('Opening Claude Code. Type /exit there to come back to this view.', DIM)], self.w), '']))
+        self.hint, self.asked_first = '', self.asks_first()
+        if self.asked_first or not self.how:
+            note = 'Claude Code asks this only once. It is because AndCode lets Claude work in this chat without asking you first. ' \
+                'To open it, choose "Yes, I accept": press ↓, then ENTER.' if self.asked_first else 'Opening Claude Code…'
+            self.write('\033[H\033[2J' + ''.join(l + '\r\n' for l in flow([(note, ORANGE)], os.get_terminal_size()[0])))
+        if not self.how: self.tab('set-option', '@full', str(os.getpid()))  # the button at the top that closes it
         self.end_own()
         if self.how != '--new' and not self.stale: self.set_aside(False)
         if self.how != '--new' and not self.app: self.missed()
         if self.stale: self.hide()
         what = ['claude', *self.settings(), '--session-id' if self.how == '--new' else '--resume', self.id]
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if sys.stdin.isatty(): termios.tcflush(0, termios.TCIFLUSH)  # a second, quick tap on the button is not for Claude Code
         self.full = subprocess.Popen(what, cwd=os.getcwd() if self.how == '--new' else self.folder(), env={**self.env(), **{k: v for k, v in os.environ.items() if k.startswith('TMUX')}},
                                      preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         self.wanted = self.how
@@ -904,6 +958,8 @@ class Room:
         signal.signal(signal.SIGINT, self.leave)
         self.unhide()
         if not self.behind: self.stale = 0  # nothing happened there
+        self.back = 0
+        self.tab('set-option', '-u', '@full')
         self.write('\033[?1049l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1004l\033[?2004l\033[<u\033[>4;0m\033[?25h' + OFF)
         self.how = ''
         self.show()
@@ -915,7 +971,11 @@ class Room:
             try: input(f'\nClaude Code stopped with an error ({code}). The chat is saved.\nPress Enter to go back. ')
             except EOFError: pass
         if how: return False
+        words = ' '.join(self.tab('capture-pane', '-p', '-J').split()).removeprefix('Opening Claude Code…') if code else ''
         self.after_full()
+        if code and self.asked_first and self.asks_first(): self.say('Not opened, because the answer was "No, exit". To open it, tap Claude Code again and choose "Yes, I accept": press ↓, then ENTER.', 60)
+        elif code < 0: self.say(f'Android closed Claude Code (signal {-code}), mostly because memory is full. The chat is saved.', 60)
+        elif code: self.say(f'Claude Code stopped with an error ({code}): {words[:200]}', 60)
         return True
 
     # -- the screen --
@@ -959,7 +1019,7 @@ class Room:
         self.write('\033[H\033[2J\033[3J')
         self.paint([l for x in self.items for l in draw(x, self.w)])
 
-    def say(self, text, seconds=6): self.hint, self.until, self.shown = text, time.time() + seconds, None
+    def say(self, text, seconds=8): self.hint, self.until = text, time.time() + seconds
 
     def box(self, w, most):
         """The lines of what you are typing, and where the cursor is in them."""
@@ -972,37 +1032,66 @@ class Room:
         top = max(0, at[0] - most + 1)
         return rows[top:top + most], (at[0] - top, at[1])
 
+    def buttons(self, w):
+        """The last lines: what you can do now, to tap or with the keys next to it. Stop comes last, so the others never move."""
+        lines, x = [('', ())], 0
+        can = [('Claude Code', ' CTRL+F', '\x06', BUTTON), ('Chats', ' CTRL+Q', '\x11', BUTTON)]
+        if self.busy: can.append(('Stopping…' if self.stopped else 'Really stop?', '', '\033', STOP) if self.stopped or time.time() - self.esc < 5 else ('Stop', ' ESC ESC', '\033', STOP))
+        for name, key, what, color in can:
+            n = len(name) + len(key) + 4
+            if x and x + n > w: lines.append(('', ())); x = 0
+            line, places = lines[-1]
+            lines[-1] = f'{line}  {color} {name} {OFF}{key}', places + ((x, x + n, what),)
+            x += n
+        return lines
+
     def area(self):
-        """Everything under the chat: what Claude is doing, what you are typing, the keys."""
-        w, h, out = self.w, self.h, []
+        """Everything under the chat: what Claude is doing, what you are typing, the buttons. As lines, each with the places in it that
+        you can tap (first column, column after it, what you mean by that), and where the cursor is."""
+        w, h, out, now = self.w, self.h, [], int(time.time())
         if self.busy:
             for name, i, since in list(self.chat.steps.values())[-2:]:
                 if self.asks: break
                 name, what = call(name, i)
                 what = ' '.join(what.split())
-                out += ['', f'{DIM}●{OFF} {BOLD}{cut(name, w - 2)}{OFF}' + (cut(f'({what})', w - 2 - size(name)) if size(name) < w - 12 else ''), f'  {DIM}⎿  Running… {took(time.time() - since)}{OFF}']
-            if not self.asks: out += ['', f"{ORANGE}{'·✢✳✶✻✽'[int(time.time()) % 6]} {'Waiting for your answer' if self.busy == 'waiting' else 'Working'}…{OFF} {DIM}{took(time.time() - self.since)}{OFF}"]
+                out += ['', f'{DIM}●{OFF} {BOLD}{cut(name, w - 2)}{OFF}' + (cut(f'({what})', w - 2 - size(name)) if size(name) < w - 12 else ''), f'  {DIM}⎿  Running… {took(now - int(since))}{OFF}']
+            if not self.asks: out += ['', f"{ORANGE}✻ {'Waiting for your answer' if self.busy == 'waiting' else 'Working'}…{OFF} {DIM}{took(now - int(self.since))}{OFF}"]
         for t, *_ in self.sent: out.append(f"  {DIM}❯ {cut(' '.join(t.split()), w - 4)}{OFF}")
-        if self.asks: out += self.asking(w)
+        out = [(l, ()) for l in out] + (self.asking(w) if self.asks else [])
         rows, (r, c) = self.box(w - 3, max(1, min(8, h // 3)))
         if self.hint and time.time() > self.until: self.hint = ''
-        keys = self.hint or ' · '.join(x for x in ('⇄ AndCode' if self.app or self.other.get('app') else '', 'Esc Esc: stop' if self.busy else '^F: Claude Code', '^Q: chats') if x)
-        foot = [f'{DIM}{"─" * w}{OFF}'] + [('❯ ' if not n else '  ') + x for n, x in enumerate(rows)] + [f'{DIM}{"─" * w}{OFF}']
-        foot += [(ORANGE if self.hint else DIM) + '  ' + l + OFF for l in flow([(keys, '')], w - 3)[:3]]
-        out = (out + ([''] if not out else []))[-max(0, h - 1 - len(foot)):] if h - 1 > len(foot) else []
+        shared = ' ⇄ AndCode ──' if self.app or self.other.get('app') else ''
+        foot = [f'{DIM}{"─" * (w - len(shared))}{shared}{OFF}'] + [('❯ ' if not n else '  ') + x for n, x in enumerate(rows)] + [f'{DIM}{"─" * w}{OFF}']
+        say = self.hint or 'Claude Code opens when Claude is done.' * bool(self.wish)
+        foot += [f'  {ORANGE}{l}{OFF}' for l in flow([(say, '')], w - 3)[:5] if say]
+        foot = [(l, ()) for l in foot] + self.buttons(w)
+        out = (out or [('', ())])[-max(0, h - 1 - len(foot)):] if h - 1 > len(foot) else []
         return out + foot, (len(out) + 1 + r, 2 + c)
 
     def paint(self, new=()):
         """Write new lines above the area, and the area again under them. Everything above scrolls away as usual."""
         if A.PLAIN: return print('\n'.join(new), flush=True) if new else None
-        now = self.area()
-        if not new and now == self.shown: return
-        lines, (row, col) = now
-        t = '\033[?2026h\033[?25l' + (f'\033[{min(self.above, self.h - 1)}A' if self.above else '') + '\r\033[J'
-        t += ''.join(l + OFF + '\r\n' for l in new) + '\r\n'.join(lines)
+        (lines, (row, col)), old = self.area(), self.shown[0] if self.shown else ()
+        less = max(0, len(old) - len(new) - len(lines))  # when the area gets smaller, what you tap stays where it is
+        lines, row = [('', ())] * less + lines, row + less
+        if not new and (lines, (row, col)) == self.shown: return
+        t = '\033[?25l' + (f'\033[{min(self.above, self.h - 1)}A' if self.above else '') + '\r'
+        if not new and len(lines) == len(old): t += '\r\n'.join('' if l == was else over(l[0], self.w) for l, was in zip(lines, old))
+        else: t += ''.join(over(l, self.w) + '\r\n' for l in new) + '\r\n'.join(over(l, self.w) for l, _ in lines) + '\033[J'
         if len(lines) - 1 > row: t += f'\033[{len(lines) - 1 - row}A'
-        self.write(t + f'\r\033[{col}C\033[?25h\033[?2026l')
-        self.above, self.shown = row, now
+        self.write(t + f'\r\033[{col}C\033[?25h')
+        self.above, self.shown = row, (lines, (row, col))
+
+    def tap(self, x, y, cursor):
+        """You tapped this column and line of the tab. tmux also says in which line the cursor was, see attach() in andchat."""
+        row, lines = y - cursor + self.above, self.shown[0] if self.shown else ()
+        for near in (0, 1, -1):  # a finger is not that exact, so the lines around a button count too, but not for an answer
+            for a, b, what in lines[row + near][1] if 0 <= row + near < len(lines) else ():
+                if not a <= x < b or near and what.isdecimal(): continue
+                if not what.isdecimal(): return self.key(what)
+                if self.question()[2]: return self.put(', ' * bool(self.text) + what)
+                self.text = what
+                return self.key('\r')
 
     # -- typing --
 
@@ -1031,16 +1120,19 @@ class Room:
             else: self.key(k)
 
     def put(self, t):
+        self.wish = 0  # you go on here
         t = re.sub('[\x00-\x09\x0b-\x1f\x7f-\x9f]', lambda m: '    ' if m[0] == '\t' else '', t)
         self.text, self.cur = self.text[:self.cur] + t + self.text[self.cur:], self.cur + len(t)
 
     def key(self, k):
+        if m := re.fullmatch(r'\033\[<(\d+);(\d+);(\d+)M', k): return self.tap(*map(int, m.groups()))
         t, c = self.text, self.cur
         line = t.rfind('\n', 0, c) + 1                          # where this line starts and ends
         last = t.find('\n', c) if '\n' in t[c:] else len(t)
         esc, self.esc = self.esc, 0
         if k == '\r':
             if t[:c].endswith('\\'): self.text, self.cur = t[:c - 1] + '\n' + t[c:], c; return
+            if m := re.fullmatch(r'(?:\^|ctrl *[+-]? *)([fq])', t.strip(), re.I): self.text, self.cur = '', 0; return self.key('\x06' if m[1] in 'fF' else '\x11')
             if not t.strip() or self.asks and time.time() - self.asked < 0.7: return  # that Enter was not for this question
             self.text, self.cur, self.nth, self.hint = '', 0, 0, ''
             if not self.asks: self.old.append(t)
@@ -1069,19 +1161,14 @@ class Room:
             self.cur = len(self.text)
         elif k == '\x03':
             if t: self.text, self.cur = '', 0
-            else: self.say('Ctrl+Q goes back to your chats. Claude keeps working.')
-        elif k == '\x04': self.say('Ctrl+Q goes back to your chats. Claude keeps working.')
+            else: self.say('To go back to your chats, tap Chats or press CTRL+Q. Claude keeps working.')
+        elif k == '\x04': self.say('To go back to your chats, tap Chats or press CTRL+Q. Claude keeps working.')
         elif k == '\x0c': self.repaint()
         elif k == '\033' and self.busy:
-            if time.time() - esc < 3: self.say('Stopping Claude…', 2); self.stop()
-            else: self.esc = time.time(); self.say('Press Esc again to stop Claude.', 3)
-        elif k == '\x06':
-            self.look()  # it can have finished just now
-            if self.busy: self.say("Claude is working. Its own screen can open when it is done.")
-            elif not self.door: self.say("Not now: AndCode's Terminal has this chat open too.")
-            elif self.app and self.app['pid'] != self.stale and carries(self.app) and not hooked(self.app):
-                self.say('Not in this chat: its Claude in AndCode carries this connection. Restart AndCode, then it works.', 15)
-            else: self.start_full()
+            if time.time() - esc < 5: self.stop()
+            else: self.esc = time.time()
+        elif k == '\x06': self.open_full()
+        elif k == '\x11': A.tmux('detach-client')  # the one that was used last, so the one with your finger on it
 
 
 def main(a):
@@ -1089,6 +1176,7 @@ def main(a):
     os.makedirs(A.CONF, exist_ok=True)
     room = Room(a[0], a[1] if len(a) > 1 else '')
     for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM): signal.signal(s, room.leave)
+    signal.signal(signal.SIGUSR2, room.go_back)  # not USR1: Android blocks that one in everything that an app starts
     try: room.run()
     except Exception as e:
         if e.args[:1] == (errno.ENOSYS,):

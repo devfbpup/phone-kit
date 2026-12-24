@@ -40,5 +40,5 @@ add "$S" andchat-server '.hooks.SessionStart += [{"hooks": [{"type": "command", 
 add "$S" andchat-hook 'def hook($what; $time): [{"hooks": [{"type": "command", "command": "/usr/local/bin/andchat-hook \($what)", "timeout": $time}]}];
   .hooks.SessionStart += hook("start"; 20) | .hooks.UserPromptSubmit += hook("prompt"; 20) | .hooks.PermissionRequest += hook("ask"; 3600)'
 /usr/local/bin/andchat-server
-[ "${1:-}" != update ] || { echo "andchat is up to date."; exit 0; }
+[ "${1:-}" != update ] || { echo "andchat is up to date. Chats that are open in it now get this version when you close them (CTRL+X in the list) and open them again."; exit 0; }
 exec python3 -I "$H/pair.py"
