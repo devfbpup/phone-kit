@@ -1,29 +1,46 @@
 #!/bin/bash
 # Open an AndCode Claude chat full screen, in tmux, so several terminals can show the same live chat.
-#   andchat            the main chat (set with: andchat main ID; otherwise the newest)
-#   andchat ID         another chat        andchat newest   the newest chat
-#   andchat main ID    change the main chat
-#   andchat list       recent chats        andchat web      browser address
-#   andchat addkey 'ssh-ed25519 AAAA...'   let another SSH app in
-C=/root/.config/andchat; P=/root/.claude/projects/-workspace
-ids() { ls -t "$P"/*.jsonl 2>/dev/null; }
-case "${1:-}" in
-  list) ids | head -15 | while read -r f; do echo "$(date -r "$f" '+%d %b %H:%M')  $(basename "$f" .jsonl)"; done; exit;;
+#   andchat            menu of Claude, Codex and OpenCode chats, newest first (new ones appear by themselves)
+#   andchat new        start a new chat    andchat newest   open the newest chat
+#   andchat ID         open one chat       andchat list     only show the list
+#   andchat web        browser address     andchat addkey 'ssh-ed25519 AAAA...'   let another SSH app in
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8
+C=/root/.config/andchat
+name() { [ "$1" = claude ] && echo "chat-${2:0:8}" || echo "$1-${2: -8}"; }
+A=${1:-}
+case "$A" in
+  list) andchat-list | while IFS=$'\t' read -r t i d m c; do echo "$d  $t  $i  ${m:0:40}"; done; exit;;
   web) echo "http://127.0.0.1:7681/$(cat $C/web-secret)/"; exit;;
   addkey) printf '%s\n' "${2:-}" | ssh-keygen -l -f - || { echo "That is not a public key."; exit 1; }
     umask 077; mkdir -p /root/.ssh; printf '%s\n' "$2" >> /root/.ssh/authorized_keys; echo "Added."; exit;;
-  main) [ -f "$P/${2:-}.jsonl" ] || { echo "No such chat: ${2:-}"; exit 1; }; echo "$2" > $C/chat-id; echo "Main chat: $2"; exit;;
-  newest) ID=$(basename "$(ids | head -1)" .jsonl);;
-  "") ID=$(cat $C/chat-id 2>/dev/null || basename "$(ids | head -1)" .jsonl);;
-  *) ID=$1;;
+  ""|menu) mapfile -t L < <(andchat-list)
+    W=$(( $(tput cols 2>/dev/null || echo 50) - 6 )); echo; echo "Your chats, newest first"; echo
+    for k in "${!L[@]}"; do IFS=$'\t' read -r t i d m c <<<"${L[$k]}"
+      o=; tmux has-session -t "=$(name "$t" "$i")" 2>/dev/null && o="  (open)"
+      f=; [ "$c" = /workspace ] || f="  ${c#/workspace/}"
+      printf '%3d  %s\n     %s  %s%s%s\n' $((k+1)) "${m:0:$W}" "$t" "$d" "$f" "$o"; done
+    echo; echo "  n  Start a new Claude chat"; echo
+    read -rp "Number, n, or Enter for the newest: " A || exit 1
+    case "$A" in n|N) A=new;; "") A=newest;; q|Q) exit;;
+      *) [[ $A =~ ^[0-9]{1,2}$ ]] && ((10#$A >= 1 && 10#$A <= ${#L[@]})) || { echo "No such number."; exit 1; }
+         IFS=$'\t' read -r _ A _ <<<"${L[$((10#$A-1))]}";; esac;;
 esac
-[[ $ID =~ ^[0-9a-f-]{36}$ && -f "$P/$ID.jsonl" ]] || { echo "No such chat: $ID (try: andchat list)"; exit 1; }
+case "$A" in
+  new) T=claude; ID=$(cat /proc/sys/kernel/random/uuid); D=/workspace;;
+  newest) IFS=$'\t' read -r T ID _ _ D < <(andchat-list);;
+  *) IFS=$'\t' read -r T ID _ _ D < <(andchat-list | awk -F'\t' -v i="$A" '$2==i');;
+esac
+[[ ${ID:-} =~ ^[A-Za-z0-9_-]{8,64}$ ]] || { echo "No such chat. Try: andchat   or: andchat new"; exit 1; }
+case "$T" in
+  claude) RUN="claude --resume $ID"; [ "$A" = new ] && RUN="claude --session-id $ID";;
+  codex) RUN="codex resume $ID --no-daemon";;
+  opencode) RUN="opencode --session $ID";;
+esac
 # Same settings AndCode gives Claude. The approval wait is longer because you answer in the terminal.
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export USE_BUILTIN_RIPGREP=0 LANG=C.UTF-8
+export USE_BUILTIN_RIPGREP=0 JAVA_HOME=/usr/lib/jvm/java-17-openjdk SHELL=/bin/bash
 export CLAUDE_CODE_DISABLE_AUTOUPDATER=1 CLAUDE_CODE_NO_FLICKER=1 ANDCODE_PERMISSION_TIMEOUT_SEC=3500
-export JAVA_HOME=/usr/lib/jvm/java-17-openjdk SHELL=/bin/bash
 [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] || export TERM=xterm-256color
 unset TMUX
-cd /workspace || exit 1
-exec tmux -u new-session -A -s "chat-${ID:0:8}" "claude --resume $ID $ANDCHAT_TEST"
+cd "$D" || exit 1
+# PATH is set again inside because an already running tmux keeps its old one.
+exec tmux -u new-session -A -s "$(name "$T" "$ID")" "export PATH='$PATH'; $RUN"

@@ -9,7 +9,7 @@ umask 077; mkdir -p "$C" /etc/dropbear /root/.ssh /root/.claude
 [ -f /etc/dropbear/dropbear_ed25519_host_key ] || dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null
 # A new secret browser address for this phone. It is never stored in this folder.
 [ -s "$C/web-secret" ] || head -c 18 /dev/urandom | base64 | tr '+/' '-_' > "$C/web-secret"
-install -m 755 "$H/andchat" "$H/andchat-server" /usr/local/bin/
+install -m 755 "$H/andchat" "$H/andchat-list" "$H/andchat-server" /usr/local/bin/
 [ -e /usr/local/bin/mychat ] || install -m 755 "$H/mychat" /usr/local/bin/mychat
 [ -e /root/.tmux.conf ] || cp "$H/tmux.conf" /root/.tmux.conf
 # Start automatically with every Claude chat. Other settings are kept.

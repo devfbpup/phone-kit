@@ -1,0 +1,39 @@
+#!/usr/bin/python3 -I
+# Recent Claude, Codex and OpenCode chats in AndCode, newest first: tool, id, date, title, folder (TAB between). Read only.
+import glob, json, os, re, sqlite3, time
+rows = []
+def add(tool, i, t, title, cwd='/workspace'):
+    title = re.sub(r'<system-reminder>.*?</system-reminder>', ' ', title or '', flags=re.S)
+    title = ''.join(c if c.isprintable() else ' ' for c in title)
+    rows.append((t, tool, i, ' '.join(title.split())[:90] or '(no title)', cwd))
+for f in glob.glob('/root/.claude/projects/*/*.jsonl'):
+    title = cwd = ''
+    with open(f, errors='replace') as h:
+        for l in h:
+            if '"user"' not in l and '"cwd"' not in l: continue
+            try: d = json.loads(l)
+            except ValueError: continue
+            if not isinstance(d, dict): continue
+            cwd = cwd or d.get('cwd') or ''
+            if d.get('type') != 'user' or d.get('isMeta'): continue
+            m = d.get('message', {}).get('content', '')
+            if isinstance(m, list): m = ' '.join(x.get('text', '') for x in m if isinstance(x, dict) and x.get('type') == 'text')
+            m = re.sub(r'<([a-z_-]+)[^>]*>.*?</\1>', ' ', m, flags=re.S)
+            if m.strip(): title = m; break
+    if cwd: add('claude', os.path.basename(f)[:-6], os.path.getmtime(f), title, cwd)
+names = {}
+try:
+    for l in open('/root/.codex/session_index.jsonl'):
+        d = json.loads(l); names[d['id']] = d.get('thread_name')
+except (OSError, ValueError, KeyError): pass
+for f in glob.glob('/root/.codex/sessions/*/*/*/*.jsonl'):
+    i = f[:-6][-36:]; add('codex', i, os.path.getmtime(f), names.get(i))
+try:
+    c = sqlite3.connect('file:/root/.local/share/opencode/opencode.db?mode=ro', uri=True, timeout=3)
+    seen = set()
+    for table in ('session_v2', 'session'):
+        for i, t, u in c.execute(f'select id,title,time_updated from {table} where parent_id is null and time_archived is null'):
+            if i not in seen: seen.add(i); add('opencode', i, u / 1000, t)
+except sqlite3.Error: pass
+for t, tool, i, title, cwd in sorted(rows, reverse=True)[:30]:
+    print(tool, i, time.strftime('%d %b %H:%M', time.localtime(t)), title, cwd, sep='\t')

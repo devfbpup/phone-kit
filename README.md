@@ -20,14 +20,15 @@ Needs [AndCode](https://github.com/yuga-hashimoto/and-code) with Claude signed i
 ## Use
 | Command | Where | What |
 |---|---|---|
-| `andchat` | Termux | open the main chat, or the newest one if none is set |
-| `andchat list` / `andchat ID` / `andchat newest` | Termux | choose another chat |
-| `andchat main ID` | Termux | set the main chat |
+| `andchat` | Termux | menu of all Claude, Codex and OpenCode chats, newest first; new ones appear by themselves |
+| `andchat new` | Termux | start a new Claude chat |
+| `andchat newest` / `andchat ID` / `andchat list` | Termux | open the newest or a certain chat, or only list them |
 | `andchat web` | Termux | address for a browser on this phone; keep it private |
 | `andchat-server restart` | AndCode terminal | restart the connection |
 | `andchat addkey '...'` | AndCode terminal | let another SSH app in: host 127.0.0.1, port 8024, user root |
 
 - **Keyboard:** use the keyboard button in Termux's bottom row. Tapping the chat does not open it in full screen.
+- **Switch chats:** Ctrl+b then d leaves a chat running; run `andchat` again to pick another.
 - **One place at a time:** AndCode's own chat screen is a separate Claude process, so do not type in both.
 - **"AndCode is not answering":** open AndCode's terminal and run `andchat-server`.
 
