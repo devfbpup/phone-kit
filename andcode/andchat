@@ -372,7 +372,8 @@ def menu(query=''):
     here = ['--disabled', '--info=inline-right', '--with-nth=3..', '--accept-nth=2', '--print-query', '--prompt=Search: ', '--header=Tap: open  Tab: preview  Esc: back',
             '--with-shell=sh -c', f'--preview={ME} _preview {{2}} {{q}}', '--preview-window=down,45%,wrap-word,follow,noinfo,border-top,<8(hidden)',
             '--bind=left-click:accept,enter:accept-non-empty,tab:toggle-preview',
-            f'--bind=change:reload({ME} _rows {{q}}),ctrl-r:reload({ME} _rows {{q}}),ctrl-x:execute-silent({ME} close {{2}})+reload({ME} _rows {{q}})',
+            # The short wait saves work: the next letter you type stops a search that did not start yet.
+            f'--bind=change:reload(sleep 0.25; {ME} _rows {{q}}),ctrl-r:reload({ME} _rows {{q}}),ctrl-x:execute-silent({ME} close {{2}})+reload({ME} _rows {{q}})',
             '--bind=load:transform([ "$FZF_QUERY" ] && echo first || echo "pos(2)")', '--bind=esc:transform([ "$FZF_QUERY" ] && echo clear-query || echo abort)',
             '--bind=click-header:transform(case $FZF_CLICK_HEADER_WORD in Tab:|preview) echo toggle-preview;; Esc:|back) echo abort;; esac)']
     while True:

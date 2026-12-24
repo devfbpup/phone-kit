@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Tests for andchat. They use their own home folder, tmux server and stand-in agents, so they never touch real chats.
 All:  python3 tests/test_andchat.py      One group:  python3 tests/test_andchat.py Reading"""
-import importlib.machinery, importlib.util, json, os, random, re, shutil, socket, sqlite3, subprocess, sys, tempfile, time, unittest
+import glob, importlib.machinery, importlib.util, json, os, random, re, shutil, socket, sqlite3, subprocess, sys, tempfile, time, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ANDCHAT = ROOT + '/andcode/andchat'
@@ -22,9 +22,23 @@ class Phone(unittest.TestCase):
 
     def tearDown(self):
         self.outer('kill-server')
-        subprocess.run(['tmux', 'kill-server'], env=self.env, capture_output=True)
-        for p in self.agents: p.kill(); p.wait(); p.stdin.close()
+        while left := self.started():  # look again: one of them can start another one at the last moment
+            for p in left:
+                try: os.kill(p, 9)
+                except OSError: pass
+            time.sleep(0.1)
+        for p in self.agents: p.wait(); p.stdin.close()
         shutil.rmtree(self.dir, ignore_errors=True)
+
+    def started(self):
+        """Every process that has the home folder of this test, so also what went to the background."""
+        found = []
+        for f in glob.glob('/proc/[0-9]*/environ'):
+            try:
+                with open(f, 'rb') as h:
+                    if f'HOME={self.home}'.encode() in h.read().split(b'\0'): found.append(int(f.split('/')[2]))
+            except OSError: pass
+        return found
 
     # chats on disk
     def chat(self, i, *said, age=60, cwd=None, extra=()):
@@ -409,10 +423,6 @@ class Doors(Phone):
         with open(self.conf + '/ports', 'w') as h: h.write(f'SSH={self.ssh} WEB={self.web}\n')
         with open(self.conf + '/web-secret', 'w') as h: h.write('secret\n')
         self.env['ANDCHAT_EVERY'] = '2'
-
-    def tearDown(self):
-        for what in (f'^dropbear .*:{self.ssh} ', f'^ttyd .* {self.web} '): subprocess.run(['pkill', '-f', what])
-        super().tearDown()
 
     def screen(self):
         """There is no screen here. When a test fails, the logs and what runs tell more."""
