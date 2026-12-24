@@ -99,7 +99,7 @@ class Phone(unittest.TestCase):
     def cmd(self, *args, **env):
         return subprocess.run([sys.executable, '-IS', ANDCHAT, *args], env={**self.env, **env}, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
 
-    def outer(self, *args): return subprocess.run(['tmux', '-L', os.path.basename(self.dir), '-f', '/dev/null', *args], capture_output=True, text=True)
+    def outer(self, *args): return subprocess.run(['tmux', '-S', self.dir + '/outer', '-f', '/dev/null', *args], capture_output=True, text=True)
 
     def open(self, *args, size=(48, 36), **env):
         """Start andchat on the pretend screen."""
@@ -416,9 +416,15 @@ class OneChat(Phone):
         self.hooks()
         self.chat(A, 'you: first question', 'claude: first answer', entry='sdk-cli')
 
+    def saved(self):
+        with open(f'{self.home}/.claude/projects/fake/{A}.jsonl') as h: return h.read()
     def answers(self, text):
         """How often Claude answered this. Twice would mean that two of them were at work."""
-        with open(f'{self.home}/.claude/projects/fake/{A}.jsonl') as h: return h.read().count(f'"Answer to {text}"')
+        return self.saved().count(f'"Answer to {text}"')
+
+    def enough(self):
+        """Ends "work 60". So a test does not depend on how fast the phone is."""
+        open(self.home + '/enough', 'w').close()
 
     def test_write_in_both_places(self):
         p = self.andcode(A, slow=0.3)
@@ -426,7 +432,8 @@ class OneChat(Phone):
         self.type('from the terminal\r'); self.see('● Answer to from the terminal')
         self.until(lambda: p.shown() == ['> 💬 **You, in the terminal:** from the terminal', 'Answer to from the terminal', 'success'], p.shown())
         p.write('from andcode'); s = self.see('● Answer to from andcode'); self.assertIn('❯ from andcode', s)
-        p.write('work 4'); self.see('Running…'); self.type('sent meanwhile\r'); self.type('and another\r'); s = self.see('● Answer to and another'); self.assertIn('❯ sent meanwhile', s)
+        p.write('work 60'); self.see('Running…'); self.type('sent meanwhile\r'); self.type('and another\r'); self.see('❯ and another'); self.enough()
+        s = self.see('● Answer to and another'); self.assertIn('❯ sent meanwhile', s)
         self.until(lambda: p.shown()[-1] == 'success' and {'> 💬 **You, in the terminal:** sent meanwhile', '> 💬 **You, in the terminal:** and another', 'Answer to and another'} < set(p.shown()), p.shown())
         self.assertEqual([self.answers(x) for x in ('from the terminal', 'from andcode', 'and another')], [1] * 3)
         self.keys('C-q'); self.see('LEFT 0'); self.assertIsNone(p.poll()); self.assertEqual(self.tabs(), ['chat-aaaaaaaa'])
@@ -442,10 +449,10 @@ class OneChat(Phone):
 
     def test_andcode_joins_a_working_terminal(self):
         """The new process of AndCode does not know the end of the chat. It must not answer, and must show everything."""
-        self.open('aaaaaaaa'); self.see('● first answer'); self.type('work 5\r'); self.see('Running…')
-        p = self.andcode(A, slow=0.3); p.write('from andcode'); s = self.see('● Answer to from andcode'); self.assertNotIn('Stopped', s)
+        self.open('aaaaaaaa'); self.see('● first answer'); self.type('work 60\r'); self.see('Running…')
+        p = self.andcode(A, slow=0.3); p.write('from andcode'); self.see('❯ from andcode'); self.enough(); s = self.see('● Answer to from andcode'); self.assertNotIn('Stopped', s)
         self.until(lambda: p.shown()[-2:] == ['Answer to from andcode', 'success'], p.shown())
-        self.assertIn('> 💬 **You, in the terminal:** work 5', p.shown()); self.assertEqual(self.answers('from andcode'), 1)
+        self.assertIn('> 💬 **You, in the terminal:** work 60', p.shown()); self.assertEqual(self.answers('from andcode'), 1)
         self.type('more\r'); self.see('● Answer to more'); self.until(lambda: p.shown()[-3:] == ['> 💬 **You, in the terminal:** more', 'Answer to more', 'success'], p.shown())
 
     def test_stop_from_both_places(self):
@@ -522,8 +529,9 @@ class OneChat(Phone):
 
     def test_termux_joins_while_claude_works_in_andcodes_terminal(self):
         """That Claude cannot move to the tab before it is done. The tab shows it and passes on what you type."""
-        self.terminal('aaaaaaaa'); self.type('work 6\r'); self.until(lambda: self.answers('x') or '"sleep 6"' in open(f'{self.home}/.claude/projects/fake/{A}.jsonl').read(), 'the work to begin')
-        self.at = 'o'; self.open('aaaaaaaa'); s = self.see('Working'); self.assertNotIn('another terminal', s); self.type('typed meanwhile\r'); self.see('● Answer to typed meanwhile')
+        self.terminal('aaaaaaaa'); self.type('work 60\r'); self.until(lambda: 'sleep 60' in self.saved(), 'the work to begin')
+        self.at = 'o'; self.open('aaaaaaaa'); s = self.see('Working'); self.assertNotIn('another terminal', s); self.type('typed meanwhile\r'); self.see('❯ typed meanwhile')
+        self.enough(); self.see('● Answer to typed meanwhile')
         self.at = 't'; self.see('❯ typed meanwhile'); self.see('● Answer to typed meanwhile'); time.sleep(2.5); self.keys('C-c'); self.see('LEFT 0')
         self.at = 'o'; self.type('alone now\r'); self.see('● Answer to alone now'); self.assertEqual([self.answers(x) for x in ('typed meanwhile', 'alone now')], [1, 1])
 
@@ -640,7 +648,7 @@ class Doors(Phone):
             os.unlink(self.conf + '/web-secret') if left is None else open(self.conf + '/web-secret', 'w').close()
             r = self.server(); self.assertIn('SSH: on', r.stdout); self.assertIn('Browser: off', r.stdout); self.assertFalse(answers(self.web))
         with open(self.conf + '/web-secret', 'w') as h: h.write('made-up\n')
-        self.assertIn(f'Browser: http://127.0.0.1:{self.web}/made-up/', self.server().stdout)
+        r = self.server(); self.assertIn('Browser: on', r.stdout); self.assertNotIn('made-up', r.stdout)  # it is a secret
 
     def test_other_ports(self):
         """Also while the doors are open already. What keeps them open must not bring the old ports back."""

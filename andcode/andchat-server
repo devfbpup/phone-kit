@@ -65,4 +65,4 @@ case "${1:-}" in
 esac
 doors
 up ssh dropbear && echo "SSH: on (127.0.0.1:$SSH)" || echo "SSH: off, see $C/ssh.log"
-up web ttyd && echo "Browser: http://127.0.0.1:$WEB/$secret/" || echo "Browser: off, see $C/web.log"
+up web ttyd && echo "Browser: on (its secret address: andchat web)" || echo "Browser: off, see $C/web.log"

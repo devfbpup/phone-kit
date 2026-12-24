@@ -54,7 +54,7 @@ def json_lines():
                 if d['type'] == 'user': todo.append(d['message']['content'][0]['text'])
                 elif d['type'] == 'control_request' and busy: busy = 0; write('user', '[Request interrupted by user]'); done()
                 elif d['type'] == 'control_response': busy = 0; write('assistant', 'You chose ' + ', '.join(d['response']['response']['updatedInput']['answers'].values())); done()
-        if busy and time.time() > busy:
+        if busy and (time.time() > busy or text.startswith('work') and os.path.exists(env['HOME'] + '/enough')):
             busy = 0
             if text.startswith('work'):
                 write('user', [{'type': 'tool_result', 'tool_use_id': 'step', 'content': 'worked'}])
