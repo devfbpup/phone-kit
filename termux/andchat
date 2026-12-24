@@ -1,6 +1,32 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# andchat: open the AndCode Claude chat here. Options are passed on (andchat list, andchat newest, andchat ID).
-S="ssh -i $HOME/.ssh/andchat_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=20 -o UserKnownHostsFile=$HOME/.ssh/andchat_known_hosts -p 8024"
-if ! (exec 3<>/dev/tcp/127.0.0.1/8024) 2>/dev/null; then
-  echo "AndCode is not answering. Open AndCode > Tools > Terminal, run: andchat-server"; echo "Then type andchat here again."; exit 1; fi
-exec $S -t root@127.0.0.1 "/usr/local/bin/andchat $(printf '%q ' "$@")"
+# andchat: your AndCode chats, here in Termux. Words after it are passed on, see: andchat help
+KNOWN=~/.ssh/andchat_known_hosts
+[ -s "$KNOWN" ] || { echo "Not connected to AndCode yet."; echo "Run setup.sh in AndCode (Tools > Terminal)."; exit 1; }
+read -r AT _ <"$KNOWN"; PORT=${AT##*:}
+SSH=(ssh -i ~/.ssh/andchat_ed25519 -p "$PORT" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8
+  -o ServerAliveInterval=20 -o UserKnownHostsFile="$KNOWN" -o LogLevel=ERROR)
+up() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
+TTY=; [ ! -t 0 ] || [ ! -t 1 ] || TTY=-t
+
+while :; do
+  if ! up; then
+    echo "AndCode is not answering." >&2
+    [ -n "$TTY" ] || exit 1
+    printf '%s\n' 'Press Enter to open AndCode, then come back.' 'This goes on by itself (Ctrl+C stops it).' \
+      'Still nothing? In AndCode, send a message' 'in a Claude chat or open Tools > Terminal.'
+    until up; do ! read -r -t 2 || am start -n com.yugahashimoto.andcode/.MainActivity >/dev/null 2>&1; done
+  fi
+  "${SSH[@]}" $TTY root@127.0.0.1 "/usr/local/bin/andchat $(printf '%q ' "$@")"; r=$?
+  if [ $r != 255 ]; then  # not a broken connection
+    [ "${1:-}" = update ] && [ $r = 0 ] && T=$(mktemp) && "${SSH[@]}" root@127.0.0.1 cat /usr/local/share/andchat/termux-andchat >"$T" \
+      && [ -s "$T" ] && chmod 755 "$T" && mv "$T" "$PREFIX/bin/andchat"
+    exit $r
+  fi
+  # Give the terminal back its normal state: full screen, taps, pasting, scrolling and cursor were set by the chat.
+  [ -z "$TTY" ] || printf '\e[?1049l\e[?1;1000;1002;1003;1004;1006;2004l\e>\e7\e[r\e8\e[0m\e[?25h\r\e[K'
+  why=$("${SSH[@]}" root@127.0.0.1 true 2>&1) || case $why in *denied*|*CHANGED*|*erification*)
+    printf '%s\n' "$why" 'AndCode does not know this Termux any more.' 'Run setup.sh in AndCode again (Tools > Terminal).'; exit 1;; esac
+  [ -n "$TTY" ] || exit $r
+  [ "${1:-}" != new ] || set --  # it was started; now show the list
+  echo "Connection lost. Trying again..."; sleep 1
+done

@@ -1,31 +1,65 @@
 #!/bin/sh
-# Start the phone-only doors into AndCode (safe to run again; it skips what already runs):
+# Keeps two phone-only doors into AndCode open. Safe to run again: it skips what already runs.
 #   SSH 127.0.0.1:8024, keys only       browser terminal 127.0.0.1:7681/<secret>/
-# They stop when the AndCode chat or terminal that started them closes.
-#   andchat-server restart   move them to this terminal (open connections drop, reconnect with andchat)
-C=/root/.config/andchat
-up() { nc -z -w 2 127.0.0.1 "$1" >/dev/null 2>&1; }
-run() { log=$1; shift
-  setsid env -i HOME=/root USER=root SHELL=/bin/bash TMPDIR=/tmp LANG=C.UTF-8 \
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@" >"$C/$log" 2>&1 </dev/null & }
-if [ "${1:-}" = restart ]; then
-  pkill -f '^dropbear .*-p 127.0.0.1:8024'; pkill -f '^ttyd -i 127.0.0.1 -p 7681'; sleep 1
-fi
-start() {
-  up 8024 || run ssh.log dropbear -F -E -s -j -k -p 127.0.0.1:8024 -r /etc/dropbear/dropbear_ed25519_host_key
-  up 7681 || run web.log ttyd -i 127.0.0.1 -p 7681 -b "/$(cat $C/web-secret)" -O -W -t fontSize=13 -t disableLeaveAlert=true /usr/local/bin/andchat
+# A door closes together with the place in AndCode it was opened from, so there are two ways to keep them open:
+#   stay         AndCode runs this when it starts (.and-code/startup-commands.json). No chat can close these doors.
+#   quiet        every Claude chat runs this when it starts. It takes over where the first way is missing:
+#                AndCode only runs startup commands when OpenCode is installed too.
+#   (nothing)    open them now, from here           restart    close them first (open connections drop)
+# Port already in use? Write for example  SSH=9024 WEB=9681  in ~/.config/andchat/ports and run setup.sh again.
+: "${HOME:=/root}"
+C=$HOME/.config/andchat; EVERY=${ANDCHAT_EVERY:-15}  # seconds between two looks (the tests do not want to wait that long)
+ports() { SSH=8024 WEB=7681; [ ! -r "$C/ports" ] || . "$C/ports"; }
+
+# alive PID: false for a program that lost the PRoot it ran in. Pressing Stop in a chat ends only the PRoot around it: what ran
+# inside stays behind and keeps its port, but cannot open a file or start anything any more.
+alive() { inside "$1" || ! inside $$; }
+inside() { while read -r key value; do [ "$key" != TracerPid: ] || return $((value == 0)); done <"/proc/$1/status"; }
+
+# up NAME PROGRAM: does it run? Its process number is on file, so looking costs next to nothing.
+up() { { read -r pid at <"$C/$1.pid" && read -r name <"/proc/$pid/comm" && [ "$name" = "$2" ] && alive "$pid"; } 2>/dev/null; }
+
+# end PID: kill it and wait until it is really gone, because only then its port is free
+end() { kill -9 "$1"; for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do kill -0 "$1" || return 0; sleep 0.2; done; } 2>/dev/null
+
+# door NAME PORT PROGRAM...: open it, unless it is open
+door() {
+  door=$1 port=$2; shift 2
+  if up "$door" "$1"; then
+    [ "$at" != "$port" ] || return 0
+    kill "$pid"  # you chose another port
+  fi
+  for pid in $(pgrep -f "^$1 .*[: ]$port "); do alive "$pid" || end "$pid"; done 2>/dev/null
+  setsid env -i HOME="$HOME" USER=root SHELL=/bin/bash TMPDIR=/tmp LANG=C.UTF-8 \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@" >"$C/$door.log" 2>&1 </dev/null &
+  pid=$!; sleep 1
+  # It stops at once when the port is taken. Then the door is open already, only its number was not on file.
+  kill -0 "$pid" 2>/dev/null || pid=$(pgrep -of "^$1 .*[: ]$port ") || return
+  echo "$pid $port" >"$C/$door.pid"
 }
-# watch PID: used by the SessionStart hook. Keeps both doors open for as long as Claude process PID lives,
-# because a server started by another chat stops when that chat closes.
-if [ "${1:-}" = watch ]; then
-  while kill -0 "$2" 2>/dev/null; do start; sleep 15; done; exit 0
-fi
-if [ "${1:-}" = quiet ]; then
-  pid=${CLAUDE_PID:-$PPID}
-  pgrep -f "andchat-server watch $pid\$" >/dev/null || setsid "$0" watch "$pid" >/dev/null 2>&1 </dev/null &
-  exit 0
-fi
-start
-for i in 1 2 3 4 5 6; do sleep 1; up 8024 && up 7681 && break; done
-up 8024 && echo "SSH: on (127.0.0.1:8024)" || echo "SSH: off, see $C/ssh.log"
-up 7681 && echo "Browser: http://127.0.0.1:7681/$(cat $C/web-secret)/" || echo "Browser: off, see $C/web.log"
+doors() {
+  ports
+  door ssh "$SSH" dropbear -F -E -s -j -k -p "127.0.0.1:$SSH" -r /etc/dropbear/dropbear_ed25519_host_key
+  read -r secret <"$C/web-secret" && [ -n "$secret" ] || return  # never without the secret address
+  door web "$WEB" ttyd -i 127.0.0.1 -p "$WEB" -b "/$secret" -O -W -t fontSize=13 -t disableLeaveAlert=true /usr/local/bin/andchat
+}
+
+case "${1:-}" in
+  stay)
+    ! up stay andchat-stay || exit 0
+    printf andchat-stay >/proc/$$/comm; echo $$ >"$C/stay.pid"
+    while :; do doors; sleep "$EVERY"; done;;
+  quiet)  # watch for as long as the Claude process ($CLAUDE_PID) lives, and say nothing
+    pid=${CLAUDE_PID:-$PPID}
+    pgrep -f "andchat-server watch $pid\$" >/dev/null || setsid "$0" watch "$pid" >/dev/null 2>&1 </dev/null &
+    exit 0;;
+  watch)
+    # The chat you work in is also the one you stop. So when another chat keeps watch too, let that one open the doors.
+    pgrep -f 'andchat-server watch' >"$C/watchers"; [ "$(wc -l <"$C/watchers")" -lt 2 ] || sleep $((EVERY + 5))
+    while kill -0 "$2" 2>/dev/null; do up stay andchat-stay || doors; sleep "$EVERY"; done
+    exit 0;;
+  restart) ports; for pid in $(pgrep -f "^dropbear .*:$SSH "; pgrep -f "^ttyd .* $WEB "); do end "$pid"; done;;
+esac
+doors
+up ssh dropbear && echo "SSH: on (127.0.0.1:$SSH)" || echo "SSH: off, see $C/ssh.log"
+up web ttyd && echo "Browser: http://127.0.0.1:$WEB/$secret/" || echo "Browser: off, see $C/web.log"

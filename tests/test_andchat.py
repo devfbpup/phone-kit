@@ -1,0 +1,605 @@
+#!/usr/bin/python3 -I
+"""Tests for andchat. They use their own home folder, tmux server and stand-in agents, so they never touch real chats.
+All:  python3 tests/test_andchat.py      One group:  python3 tests/test_andchat.py Reading"""
+import importlib.machinery, importlib.util, json, os, random, re, shutil, socket, sqlite3, subprocess, sys, tempfile, time, unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ANDCHAT = ROOT + '/andcode/andchat'
+A, B, C = (f'{x * 8}-0000-4000-8000-00000000000{n}' for n, x in enumerate('abc', 1))
+X = '01a2a686-3cd9-7c40-a4b5-f31f9d718957'
+KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB7tI0EmZ8K1o9bKq6xkqWvVnq9m0n0m3J3m3J3m3J3m test'
+
+class Phone(unittest.TestCase):
+    """A pretend phone with an empty home. An outer tmux plays the terminal app: 48 columns, 36 lines."""
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='andchat-test-')
+        self.home, self.work = self.dir + '/home', self.dir + '/work'
+        for d in ('home', 'work', 'bin', 'tmux', 'home/.claude/projects/fake'): os.makedirs(f'{self.dir}/{d}')
+        for n in ('claude', 'codex', 'opencode'): os.symlink(ROOT + '/tests/fake_agent', f'{self.dir}/bin/{n}')
+        self.env = {'HOME': self.home, 'ANDCHAT_DIR': self.work, 'PATH': f'{self.dir}/bin:/usr/local/bin:/usr/bin:/bin', 'TMUX_TMPDIR': self.dir + '/tmux',
+                    'TERM': 'xterm-256color', 'LANG': 'C.UTF-8', 'SSH_CONNECTION': 'test'}
+        self.agents = []
+
+    def tearDown(self):
+        self.outer('kill-server')
+        subprocess.run(['tmux', 'kill-server'], env=self.env, capture_output=True)
+        for p in self.agents: p.kill(); p.wait(); p.stdin.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    # chats on disk
+    def chat(self, i, *said, age=60, cwd=None, extra=()):
+        """A Claude chat file. said: 'you: text' or 'claude: text'."""
+        path = f'{self.home}/.claude/projects/fake/{i}.jsonl'
+        with open(path, 'w') as h:
+            for s in said:
+                who, text = ('user', s[5:]) if s.startswith('you: ') else ('assistant', s[8:])
+                h.write(json.dumps({'type': who, 'entrypoint': 'sdk-cli', 'timestamp': '2026-01-01T00:00:00.000Z', 'cwd': cwd or self.work,
+                                    'message': {'role': who, 'content': [{'type': 'text', 'text': text}]}}, ensure_ascii=False) + '\n')
+            for d in extra: h.write(json.dumps(d) + '\n')
+        os.utime(path, (time.time() - age,) * 2)
+        return path
+
+    def codex(self, i, *said, age=60, name=None):
+        d = self.home + '/.codex/sessions/2026/01/01'
+        os.makedirs(d, exist_ok=True)
+        path = f'{d}/rollout-2026-01-01T00-00-00-{i}.jsonl'
+        with open(path, 'w') as h:
+            h.write(json.dumps({'type': 'session_meta', 'payload': {'id': i, 'cwd': self.work}}) + '\n')
+            for who, t in said: h.write(json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': who, 'content': [{'type': 'input_text', 'text': t}]}}) + '\n')
+        os.utime(path, (time.time() - age,) * 2)
+        if name:
+            with open(self.home + '/.codex/session_index.jsonl', 'a') as h: h.write(json.dumps({'id': i, 'thread_name': name}) + '\n')
+
+    def agent(self, i, status='idle', entry='sdk-cli'):
+        """A running agent that is not in tmux, like the ones AndCode starts."""
+        p = subprocess.Popen([self.dir + '/bin/claude', '--resume', i], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, cwd=self.work, env={**self.env, 'FAKE_ENTRY': entry, 'FAKE_STATUS': status})
+        self.agents.append(p)
+        self.until(lambda: os.path.exists(f'{self.home}/.claude/sessions/{p.pid}.json'))
+        return p
+
+    # using andchat
+    def cmd(self, *args, **env):
+        return subprocess.run([sys.executable, '-IS', ANDCHAT, *args], env={**self.env, **env}, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+
+    def outer(self, *args): return subprocess.run(['tmux', '-L', os.path.basename(self.dir), '-f', '/dev/null', *args], capture_output=True, text=True)
+
+    def open(self, *args, size=(48, 36), alone=True, **env):
+        """Start andchat on the pretend screen. alone: this connection does not run inside an AndCode chat."""
+        start = [sys.executable, '-IS', ANDCHAT]
+        if alone:
+            with open(self.dir + '/alone.py', 'w') as h: h.write(f'''import importlib.machinery, importlib.util, sys
+l = importlib.machinery.SourceFileLoader('andchat', {ANDCHAT!r}); m = importlib.util.module_from_spec(importlib.util.spec_from_loader('andchat', l)); sys.dont_write_bytecode = True; l.exec_module(m)
+m.carries_us = lambda p: False
+m.main(sys.argv[1:])''')
+            start = [sys.executable, '-I', self.dir + '/alone.py']
+        self.run_on_screen(*start, *args, size=size, **env)
+
+    def run_on_screen(self, *cmd, size=(48, 36), **env):
+        vars_ = [f'{k}={v}' for k, v in {**self.env, **env}.items()]
+        self.outer('new-session', '-d', '-s', 'o', '-x', str(size[0]), '-y', str(size[1]), 'sh', '-c', 'trap : INT; "$@"; echo "LEFT $?"; sleep 99', 'sh', 'env', '-i', *vars_, *cmd)
+
+    def screen(self): return self.outer('capture-pane', '-p', '-t', 'o').stdout
+
+    def until(self, ok, what='that', seconds=12):
+        end = time.time() + seconds
+        while time.time() < end:
+            if r := ok(): return r
+            time.sleep(0.1)
+        self.fail(f'waited for {what!r}, the screen shows:\n{self.screen()}')
+
+    def see(self, text): return self.until(lambda: text in (s := self.screen()) and s, text)
+    def gone(self, text): return self.until(lambda: text not in (s := self.screen()) and s, 'no ' + text)
+    def keys(self, *k): self.outer('send-keys', '-t', 'o', *k)
+    def type(self, text): self.outer('send-keys', '-t', 'o', '-l', text)
+
+    def tap(self, text):
+        line, col = next((n, l.index(text)) for n, l in enumerate(self.see(text).split('\n'), 1) if text in l)
+        time.sleep(0.2)
+        for end in 'Mm': self.type(f'\033[<0;{col + 2};{line}{end}')
+
+    def tabs(self): return subprocess.run(['tmux', 'ls', '-F', '#{session_name}'], env=self.env, capture_output=True, text=True).stdout.split()
+
+    def module(self):
+        old = {k: os.environ.get(k) for k in self.env}
+        os.environ.update(self.env)
+        try:
+            l = importlib.machinery.SourceFileLoader('andchat', ANDCHAT)
+            m = importlib.util.module_from_spec(importlib.util.spec_from_loader('andchat', l))
+            sys.dont_write_bytecode = True
+            l.exec_module(m)
+            return m
+        finally:
+            for k, v in old.items(): os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
+
+
+class Reading(Phone):
+    def test_titles_and_order(self):
+        self.chat(A, 'you: <task-notification>\nnoise</task-notification>', 'you: /model', 'you: First real question', age=300)
+        self.chat(B, 'you: Old title', age=60, extra=[{'type': 'ai-title', 'aiTitle': 'Made up name'}, {'type': 'custom-title', 'customTitle': 'My own name'}], cwd=self.work + '/app')
+        self.chat(C, 'you: hello', age=100000, extra=[{'type': 'ai-title', 'aiTitle': 'Greeting'}])
+        self.codex(X, ('user', '# AGENTS.md instructions'), ('user', '<environment_context>x</environment_context>'), ('user', 'codex question'), age=30)
+        out = self.cmd('list').stdout.split('\n')
+        self.assertEqual([l.split()[0] for l in out[:4]], ['9d718957', 'b' * 8, 'a' * 8, 'c' * 8])
+        for l, t in zip(out, ('codex question', 'My own name  [app]', 'First real question', 'Greeting')): self.assertTrue(l.endswith(t), l)
+        self.assertIn('5 min ago', out[2])
+
+    def test_codex_name_wins(self):
+        self.codex(X, ('user', 'question'), name='Named chat')
+        self.assertIn('Named chat', self.cmd('list').stdout)
+
+    def test_search(self):
+        self.chat(A, 'you: Fix the login page', 'claude: The white screen came from a missing key', 'claude: Now it says "ready"', age=50)
+        self.chat(B, 'you: other', 'claude: something about login', 'claude: and ÉCLAIR আমার বাংলা', age=10)
+        ids = lambda *q: [l[0] for l in self.cmd('list', *q).stdout.split('\n') if l]
+        self.assertEqual(ids('LOGIN'), ['a', 'b'], 'a title comes before a newer chat that only mentions the word')
+        self.assertEqual(ids('white', 'login'), ['a'], 'one word in the title, the other in the text')
+        self.assertEqual(ids('screen', 'ready'), ['a'], 'words in different messages')
+        self.assertEqual(ids('"ready"'), ['a'])
+        self.assertEqual(ids('éclair'), ['b'])
+        self.assertEqual(ids('বাংলা'), ['b'])
+        self.assertEqual(ids('login', 'nothere'), [])
+
+    def test_message_sent_while_working(self):
+        self.chat(A, 'you: start', extra=[{'type': 'attachment', 'attachment': {'type': 'queued_command', 'commandMode': 'prompt', 'prompt': [{'type': 'text', 'text': 'use the blue one'}]}},
+                                          {'type': 'attachment', 'attachment': {'type': 'queued_command', 'commandMode': 'task-notification', 'prompt': 'robot text'}}])
+        self.assertIn('aaaaaaaa', self.cmd('list', 'blue').stdout)
+        self.assertEqual(self.cmd('list', 'robot').stdout, '')
+        self.assertIn('use the blue one', self.cmd('_preview', A, '').stdout)
+
+    def test_only_what_was_said_counts(self):
+        self.chat(A, 'you: start', extra=[{'type': 'user', 'message': {'content': [{'type': 'tool_result', 'content': 'secretword'}]}}, {'type': 'user', 'isCompactSummary': True, 'message': {'content': 'summaryword'}},
+                                          {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Bash', 'input': {'command': 'toolword'}}]}}])
+        for w in ('secretword', 'summaryword', 'toolword'): self.assertEqual(self.cmd('list', w).stdout, '', w)
+
+    def test_control_codes_are_removed(self):
+        self.chat(A, 'you: hi \033]0;pwned\007 \033[2J\u202e there', 'claude: ok \033[31m')
+        for out in (self.cmd('list').stdout, self.cmd('_preview', A, '').stdout, self.cmd('_rows', '').stdout):
+            self.assertNotIn('\033]', out); self.assertNotIn('\033[2J', out); self.assertNotIn('\u202e', out); self.assertNotIn('\033[31m', out)
+
+    def test_broken_files_do_no_harm(self):
+        self.chat(A, 'you: good one')
+        with open(f'{self.home}/.claude/projects/fake/{B}.jsonl', 'wb') as h: h.write(b'{"type":"user","cwd":"/x"\n\xff\xfe{}\n[1]\nnull\n{"type":"user","message":null}\n')
+        open(f'{self.home}/.claude/projects/fake/{C}.jsonl', 'w').close()
+        open(f'{self.home}/.claude/projects/fake/notes.jsonl', 'w').close()
+        r = self.cmd('list')
+        self.assertEqual((r.stderr, len(r.stdout.split('\n'))), ('', 2))
+
+    def test_preview(self):
+        self.chat(A, *(f'{"you" if n % 2 else "claude"}: message {n}' for n in range(1, 40)))
+        out = self.cmd('_preview', A, '').stdout
+        self.assertIn('message 39', out); self.assertIn('message 34', out); self.assertNotIn('message 33', out)
+        out = self.cmd('_preview', A, 'message 7').stdout
+        self.assertIn('message', out); self.assertIn('\033[33m7', out); self.assertNotIn('message 9', out)
+
+    def test_long_chat_is_read_from_the_end(self):
+        self.chat(A, 'you: start', *('claude: ' + 'x' * 200000 for _ in range(3)), 'you: the last words')
+        self.assertIn('the last words', self.cmd('_preview', A, '').stdout)
+
+    def test_opencode_new_and_old(self):
+        for new in (True, False):
+            os.makedirs(self.home + '/.local/share/opencode', exist_ok=True)
+            path = self.home + '/.local/share/opencode/opencode.db'
+            if os.path.exists(path): os.unlink(path)
+            db, t = sqlite3.connect(path), int(time.time() * 1000)
+            table = 'session_v2' if new else 'session'
+            db.execute(f'create table {table} (id text, title text, directory text, time_updated integer, parent_id text, time_archived integer)')
+            db.executemany(f'insert into {table} values (?,?,?,?,?,?)', [('ses_mainAAAAAAAA', 'Garden plan', self.work, t, None, None), ('ses_childBBBBBBB', 'child', self.work, t, 'ses_x', None), ('ses_goneCCCCCCCC', 'archived', self.work, t, None, 5)])
+            if new:
+                db.execute('create table session_message (id text, session_id text, type text, seq integer, data text)')
+                db.execute('create table session_part (message_id text, session_id text, ordinal integer, type text, data text)')
+                db.executemany('insert into session_message values (?,?,?,?,?)', [('m1', 'ses_mainAAAAAAAA', 'user', 1, '{"text":"where do the roses go"}'), ('m2', 'ses_mainAAAAAAAA', 'assistant', 2, '{}')])
+                db.execute("""insert into session_part values ('m2', 'ses_mainAAAAAAAA', 0, 'text', '{"type":"text","text":"beside the wall"}')""")
+            else:
+                db.execute('create table message (id text, session_id text, data text)')
+                db.execute('create table part (id text, message_id text, session_id text, time_created integer, data text)')
+                db.executemany('insert into message values (?,?,?)', [('m1', 'ses_mainAAAAAAAA', '{"role":"user"}'), ('m2', 'ses_mainAAAAAAAA', '{"role":"assistant"}')])
+                db.executemany('insert into part values (?,?,?,?,?)', [('p1', 'm1', 'ses_mainAAAAAAAA', 1, '{"type":"text","text":"where do the roses go"}'), ('p2', 'm2', 'ses_mainAAAAAAAA', 2, '{"type":"text","text":"beside the wall"}')])
+            db.commit(); db.close()
+            self.assertEqual(self.cmd('list').stdout.split()[0], 'AAAAAAAA')
+            self.assertIn('Garden plan', self.cmd('list', 'wall roses').stdout)
+            out = self.cmd('_preview', 'ses_mainAAAAAAAA', '').stdout
+            self.assertLess(out.index('roses'), out.index('wall'))
+            self.assertNotIn('archived', self.cmd('list').stdout); self.assertNotIn('child', self.cmd('list').stdout)
+
+
+class Commands(Phone):
+    def test_addkey(self):
+        path = self.home + '/.ssh/authorized_keys'
+        os.makedirs(self.home + '/.ssh')
+        with open(path, 'w') as h: h.write('ssh-ed25519 OLD other')  # no line end
+        r = self.cmd('addkey', KEY)
+        self.assertIn('Added. SHA256:', r.stdout)
+        self.assertIn('already', self.cmd('addkey', *KEY.split()).stdout)
+        with open(path) as h: self.assertEqual(h.read(), 'ssh-ed25519 OLD other\n' + KEY + '\n')
+        for bad in ('', 'hello', 'ssh-ed25519 AAAA', 'ssh-rsa ' + KEY.split()[1], KEY + '\n' + KEY, 'command="x" ' + KEY): self.assertEqual(self.cmd('addkey', bad).returncode, 1, bad)
+
+    def test_addkey_makes_private_files(self):
+        self.cmd('addkey', KEY)
+        self.assertEqual([os.stat(self.home + p).st_mode & 0o777 for p in ('/.ssh', '/.ssh/authorized_keys')], [0o700, 0o600])
+
+    def test_web(self):
+        self.assertEqual(self.cmd('web').returncode, 1)
+        os.makedirs(self.home + '/.config/andchat')
+        with open(self.home + '/.config/andchat/web-secret', 'w') as h: h.write('abc\n')
+        self.assertEqual(self.cmd('web').stdout, 'http://127.0.0.1:7681/abc/\n')
+        with open(self.home + '/.config/andchat/ports', 'w') as h: h.write('SSH=1 WEB=9681\n')
+        self.assertEqual(self.cmd('web').stdout, 'http://127.0.0.1:9681/abc/\n')
+
+    def test_ends_a_dead_connection(self):
+        """Without its PRoot nothing can be opened or started. Then the program that carries the connection must end too."""
+        dead = f"""import errno, runpy, subprocess, sys
+def run(*a, **k): raise OSError(errno.ENOSYS, 'Function not implemented')
+subprocess.run, sys.argv = run, ['andchat', 'list']
+runpy.run_path({ANDCHAT!r}, run_name='__main__')"""
+        self.chat(A, 'you: hello')
+        r = subprocess.run(['sh', '-c', '"$@"; echo still here', 'sh', sys.executable, '-IS', '-c', dead], env=self.env, capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (-9, '', ''))
+
+    def test_update_can_use_the_sign_in_of_andcode(self):
+        """git asks our helper for the saved sign-in, and never writes in that file."""
+        saved = self.home + '/.git-credentials'
+        with open(saved, 'w') as h: h.write('https://x-access-token:made-up@github.com\n')
+        with open(ANDCHAT) as h: helper = re.search(r"saved = '(credential\.helper=.*)'\n", h.read())[1]
+        git = lambda what, text: subprocess.run(['git', '-c', helper, 'credential', what], input=text, env={**self.env, 'GIT_TERMINAL_PROMPT': '0'}, capture_output=True, text=True).stdout
+        self.assertIn('password=made-up\n', git('fill', 'protocol=https\nhost=github.com\n\n'))
+        git('approve', 'protocol=https\nhost=github.com\nusername=other\npassword=other\n\n'); git('reject', 'protocol=https\nhost=github.com\nusername=x-access-token\npassword=made-up\n\n')
+        with open(saved) as h: self.assertEqual(h.read(), 'https://x-access-token:made-up@github.com\n')
+
+    def test_nothing_to_list(self):
+        self.assertIn('Start one with: andchat new', self.cmd('list').stderr)
+        self.chat(A, 'you: hello'); self.assertEqual(self.cmd('list').stderr, ''); self.assertIn('No chats with these words', self.cmd('list', 'zebra').stderr)
+
+    def test_help_and_mistakes(self):
+        self.assertIn('andchat new', self.cmd('help').stdout)
+        self.assertIn('No such chat', self.cmd('live', 'deadbeef').stderr)
+        self.assertIn('Nothing to watch', self.cmd('live').stdout)
+        self.assertEqual(self.cmd('list').stdout, '')
+
+
+class States(Phone):
+    def test_words(self):
+        for i in (A, B, C): self.chat(i, 'you: ' + i[0])
+        self.agent(A, 'busy'); self.agent(B, 'waiting', entry='cli')
+        out = self.cmd('list').stdout
+        self.assertIn('a  [working in AndCode]', out); self.assertIn('b  [needs you in another terminal]', out); self.assertTrue(out.rstrip().endswith('c') or 'c\n' in out)
+
+    def test_dead_process_is_not_open(self):
+        self.chat(A, 'you: a')
+        p = self.agent(A)
+        p.kill(); p.wait()
+        self.assertNotIn('[', self.cmd('list').stdout)
+
+    def test_reused_process_number(self):
+        self.chat(A, 'you: a')
+        os.makedirs(self.home + '/.claude/sessions')
+        with open(self.home + '/.claude/sessions/1.json', 'w') as h: json.dump({'pid': os.getpid(), 'procStart': '1', 'sessionId': A, 'status': 'idle', 'entrypoint': 'sdk-cli'}, h)
+        self.assertNotIn('[', self.cmd('list').stdout)
+
+
+class Opening(Phone):
+    def test_menu_there_and_back(self):
+        self.chat(A, 'you: Fix the login page'); self.chat(B, 'you: Plan a trip', 'claude: Take the toy train', age=500); self.codex(X, ('user', 'codex question'), age=900)
+        self.open()
+        self.see('You ›')
+        self.tap('Plan a trip'); self.see(f'FAKE claude {B}'); self.assertIn('‹ Chats  Plan a trip', self.screen().split('\n')[0])
+        self.type('one more thing\n'); self.see('SAID one more thing')
+        self.keys('C-q'); self.see('Search:')
+        s = self.see('open')
+        self.assertLess(s.index('Plan a trip'), s.index('Fix the login'), 'the chat used last is on top')
+        self.keys('Enter'); self.see('SAID one more thing'); self.tap('‹ Chats'); self.see('Search:')
+        self.type('question'); self.gone('Plan a trip'); self.keys('Enter'); self.see(f'FAKE codex {X}'); self.keys('C-q')
+        self.see('Search: question'); self.keys('Escape'); self.see('Plan a trip'); self.keys('Escape')
+        s = self.see('LEFT 0')
+        self.assertEqual([l for l in s.split('\n') if l.strip()], ['LEFT 0'], 'nothing is left on the normal screen')
+        self.assertEqual(sorted(self.tabs()), ['chat-bbbbbbbb', 'codex-9d718957'])
+
+    def test_exit_in_the_chat_comes_back(self):
+        self.chat(A, 'you: a question')
+        self.open(); self.see('You ›'); self.keys('Enter'); self.see('FAKE claude'); self.type('/exit\n'); self.see('Search:'); self.assertEqual(self.tabs(), [])
+
+    def test_new_chat(self):
+        self.open(); self.tap('+ Start a new'); s = self.see('FAKE claude')
+        i = s.split('FAKE claude ')[1].split()[0]
+        self.keys('C-q'); self.see('New chat, nothing said yet')  # not lost, although there is no chat file yet
+        self.keys('Down', 'Enter') if '> + Start' in self.screen() else self.keys('Enter')
+        self.see('FAKE claude ' + i); self.assertEqual(self.tabs(), ['chat-' + i[:8]])
+
+    def test_new_in_folder(self):
+        os.makedirs(self.work + '/my app')
+        self.open('new', 'my app'); self.assertIn('/my app', self.see('FAKE claude').replace('\n', '')); self.keys('C-q'); self.see('LEFT 0')
+
+    def test_error_stays_visible(self):
+        i = 'dead' + A[4:]
+        self.chat(i, 'you: broken chat')
+        self.open(); self.see('You ›'); self.keys('Enter'); s = self.see('Press Enter to go back')
+        self.assertIn('No conversation found', s); self.keys('Enter'); self.see('Search:'); self.assertEqual(self.tabs(), [])
+
+    def test_close_key(self):
+        self.chat(A, 'you: a question')
+        self.open(); self.see('You ›'); self.keys('Enter'); self.see('FAKE claude'); self.keys('C-q'); self.see('open'); time.sleep(0.5)
+        self.keys('C-x'); self.until(lambda: not self.tabs(), 'the tab closed'); self.until(lambda: 'open' not in self.screen().replace('Tap: open', ''), 'the mark is gone')
+
+    def test_missing_folder(self):
+        self.chat(A, 'you: a question', cwd='/not/there')
+        self.open('aaaaaaaa'); self.see('The folder of this chat is gone'); self.keys('Enter'); self.see('LEFT 0'); self.assertEqual(self.tabs(), [])
+
+    def test_words_and_ids(self):
+        self.chat(A, 'you: a question'); self.chat(B, 'you: b question')
+        self.open('b', 'question'); s = self.see('You ›'); self.assertIn('Search: b question', s); self.assertNotIn('a question\n', s.replace('b question', ''))
+        self.outer('kill-server'); self.open('bbbbbbbb'); self.see(f'FAKE claude {B}')
+
+    def test_strange_terminal(self):
+        self.chat(A, 'you: a question')
+        self.open('aaaaaaaa', TERM='xterm-fancy'); self.see('FAKE claude')
+
+    def test_small_screen(self):
+        self.chat(A, 'you: a question'); self.open(size=(40, 12)); s = self.see('a question'); self.assertNotIn('You ›', s); self.tap('a question'); self.see('FAKE claude')
+
+    def test_other_chat_in_the_same_tab(self):
+        """/clear or /resume in Claude puts another chat in the tab: the old one must open on its own again."""
+        self.chat(A, 'you: first chat'); self.chat(B, 'you: second chat', age=900)
+        self.open('aaaaaaaa'); self.see('FAKE claude'); self.type(f'/switch {B}\n'); self.see('NOW'); self.keys('C-q'); self.see('LEFT 0'); self.outer('kill-server')
+        self.assertIn('second chat  [open]', self.cmd('list').stdout); self.assertEqual(self.tabs(), ['chat-bbbbbbbb'])
+        self.open('aaaaaaaa'); self.see(f'FAKE claude {A}'); self.assertEqual(sorted(self.tabs()), ['chat-aaaaaaaa', 'chat-bbbbbbbb'])
+
+
+class OpenInAndCodeToo(Phone):
+    def test_continue_here(self):
+        self.chat(A, 'you: a question')
+        p = self.agent(A)
+        self.open('aaaaaaaa'); s = self.see('Only watch it live'); self.assertIn("also open in AndCode's chat screen", ' '.join(s.split()))
+        self.keys('Enter'); self.see('FAKE claude'); self.assertEqual(p.wait(5), 143)
+
+    def test_back_leaves_everything_alone(self):
+        self.chat(A, 'you: a question')
+        p = self.agent(A)
+        self.open(); self.see('You ›'); self.keys('Enter'); self.see('Only watch it live'); self.tap('Back'); self.see('Search:'); self.assertIsNone(p.poll()); self.assertEqual(self.tabs(), [])
+
+    def test_working_chat_is_never_closed(self):
+        self.chat(A, 'you: a question', 'claude: an answer')
+        p = self.agent(A, 'busy')
+        self.open('aaaaaaaa'); s = self.see('Open it here as well'); self.assertIn('is working', s); self.assertNotIn('Continue here', s)
+        self.tap('Only watch'); self.see('view only'); self.assertIn('an answer', self.screen())
+        self.chat(A, 'you: a question', 'claude: an answer', 'you: more'); self.see('more'); self.keys('C-c'); self.see('LEFT 0'); self.assertIsNone(p.poll())
+
+    def test_chat_that_carries_the_connection(self):
+        self.chat(A, 'you: a question')
+        p = self.agent(A)
+        self.open('aaaaaaaa', alone=False); s = self.see('Open it here as well')
+        if 'also carries this connection' in ' '.join(s.split()):  # only under PRoot, where all of this test runs in one
+            self.assertNotIn('Continue here', s); self.keys('Enter'); self.see('FAKE claude'); self.assertIsNone(p.poll())
+
+    def test_old_copy_is_started_again(self):
+        """AndCode wrote in the chat after our copy was opened: our copy has to read the chat again."""
+        self.chat(A, 'you: a question')
+        self.open('aaaaaaaa'); self.see('FAKE claude'); self.type('from the terminal\n'); self.see('SAID from the terminal'); self.keys('C-q'); self.see('LEFT 0'); self.outer('kill-server')
+        self.open('aaaaaaaa'); self.see('SAID from the terminal'); self.keys('C-q'); self.see('LEFT 0'); self.outer('kill-server')  # nothing new: the same copy
+        time.sleep(1.1)
+        p = self.agent(A); p.stdin.write(b'from andcode\n'); p.stdin.flush()
+        self.until(lambda: 'from andcode' in self.cmd('_preview', A, '').stdout)
+        p.terminate(); p.wait()
+        self.open('aaaaaaaa'); self.assertNotIn('SAID', self.see('FAKE claude')); self.assertEqual(self.tabs(), ['chat-aaaaaaaa'])
+
+
+def free_port():
+    """Below the numbers that the system gives to outgoing connections: one of those could take the port away again."""
+    while True:
+        port = random.randrange(20000, 32000)
+        try:
+            with socket.socket() as s: s.bind(('127.0.0.1', port)); return port
+        except OSError: pass
+
+def answers(port):
+    try:
+        with socket.create_connection(('127.0.0.1', port), 2) as s: return True
+    except OSError: return False
+
+def running(pid):
+    try:
+        with open(f'/proc/{pid}/stat') as h: return h.read().rsplit(')', 1)[1].split()[0] != 'Z'
+    except OSError: return False
+
+
+class Doors(Phone):
+    """andchat-server on ports of its own."""
+    def setUp(self):
+        super().setUp()
+        self.conf, self.ssh, self.web = self.home + '/.config/andchat', free_port(), free_port()
+        os.makedirs(self.conf)
+        with open(self.conf + '/ports', 'w') as h: h.write(f'SSH={self.ssh} WEB={self.web}\n')
+        with open(self.conf + '/web-secret', 'w') as h: h.write('secret\n')
+        self.env['ANDCHAT_EVERY'] = '2'
+
+    def tearDown(self):
+        for what in (f'^dropbear .*:{self.ssh} ', f'^ttyd .* {self.web} '): subprocess.run(['pkill', '-f', what])
+        super().tearDown()
+
+    def screen(self):
+        """There is no screen here. When a test fails, the logs and what runs tell more."""
+        look = 'tail -n 5 *.log *.pid ports; ps -o pid,args | grep -E "$1|$2"'
+        return subprocess.run(['sh', '-c', look, 'sh', f'[:]{self.ssh} ', f'[ ]{self.web} '], cwd=self.conf, capture_output=True, text=True).stdout
+
+    def pid(self, door):
+        with open(f'{self.conf}/{door}.pid') as h: return int(h.read().split()[0])
+    def server(self, *args): return subprocess.run(['sh', ROOT + '/andcode/andchat-server', *args], env=self.env, capture_output=True, text=True, timeout=30)
+
+    def test_open_once(self):
+        r = self.server()
+        self.assertIn(f'SSH: on (127.0.0.1:{self.ssh})', r.stdout); self.assertNotIn('off', r.stdout)
+        self.until(lambda: answers(self.ssh) and answers(self.web), 'both doors')
+        first = self.pid('ssh'), self.pid('web')
+        self.server(); self.assertEqual((self.pid('ssh'), self.pid('web')), first)
+        os.unlink(self.conf + '/ssh.pid'); os.unlink(self.conf + '/web.pid')  # as after an update from the first version
+        self.server(); self.assertEqual((self.pid('ssh'), self.pid('web')), first)
+        os.kill(first[0], 9); self.until(lambda: not answers(self.ssh), 'the closed door')
+        self.server(); self.assertNotEqual(self.pid('ssh'), first[0]); self.assertEqual(self.pid('web'), first[1]); self.until(lambda: answers(self.ssh), 'the new door')
+
+    def test_restart(self):
+        self.server(); first = self.pid('ssh'), self.pid('web')
+        r = self.server('restart'); self.assertNotIn('off', r.stdout, self.screen())
+        self.assertFalse(set(first) & {self.pid('ssh'), self.pid('web')}); self.until(lambda: answers(self.ssh) and answers(self.web), 'both doors')
+
+    def test_no_browser_door_without_a_secret(self):
+        for left in ('', None):
+            os.unlink(self.conf + '/web-secret') if left is None else open(self.conf + '/web-secret', 'w').close()
+            r = self.server(); self.assertIn('SSH: on', r.stdout); self.assertIn('Browser: off', r.stdout); self.assertFalse(answers(self.web))
+        with open(self.conf + '/web-secret', 'w') as h: h.write('made-up\n')
+        self.assertIn(f'Browser: http://127.0.0.1:{self.web}/made-up/', self.server().stdout)
+
+    def test_other_ports(self):
+        """Also while the doors are open already. What keeps them open must not bring the old ports back."""
+        stay = subprocess.Popen([ROOT + '/andcode/andchat-server', 'stay'], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.until(lambda: os.path.exists(self.conf + '/web.pid') and answers(self.ssh) and answers(self.web), 'both doors')
+            old, new = (self.ssh, self.web), (free_port(), free_port())
+            with open(self.conf + '/ports', 'w') as h: h.write('SSH=%s WEB=%s\n' % new)
+            self.ssh, self.web = new
+            self.assertIn(f'SSH: on (127.0.0.1:{self.ssh})', self.server().stdout)
+            self.until(lambda: answers(self.ssh) and answers(self.web), 'the new ports')
+            time.sleep(5); self.assertEqual([answers(x) for x in (*old, *new)], [False, False, True, True])
+        finally: stay.kill(); stay.wait()
+
+    def test_leftovers_of_a_stopped_chat_are_replaced(self):
+        """They keep the port but do nothing. No program can lose its PRoot in a test, so here a list says which ones did."""
+        self.server(); first = self.pid('ssh'), self.pid('web')
+        self.until(lambda: answers(self.ssh) and answers(self.web), 'both doors')
+        with open(ROOT + '/andcode/andchat-server') as h: code = h.read()
+        code, n = re.subn(r'(?m)^inside\(\) .*$', lambda m: 'inside() { case " %s %s " in *" $1 "*) return 1;; esac; }' % first, code)
+        self.assertEqual(n, 1)
+        r = subprocess.run(['sh', '-c', code, 'andchat-server'], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertNotIn('off', r.stdout, r.stderr + self.screen())
+        for door, port, old in (('ssh', self.ssh, first[0]), ('web', self.web, first[1])):
+            self.assertNotEqual(self.pid(door), old); self.assertFalse(running(old)); self.until(lambda: answers(port), 'the new door')
+
+    def test_watch(self):
+        chat = subprocess.Popen(['sleep', '99'])
+        try:
+            subprocess.run(['sh', ROOT + '/andcode/andchat-server', 'quiet'], env={**self.env, 'CLAUDE_PID': str(chat.pid)}, timeout=10)
+            watchers = lambda: subprocess.run(['pgrep', '-f', f'andchat-server watch {chat.pid}$'], capture_output=True, text=True).stdout.split()
+            self.until(lambda: answers(self.ssh), 'the door', 40)
+            self.assertEqual(len(watchers()), 1)
+            old = self.until(lambda: os.path.exists(self.conf + '/ssh.pid') and self.pid('ssh'), 'its number', 5)
+            os.kill(old, 9); self.until(lambda: not answers(self.ssh), 'the closed door'); self.until(lambda: answers(self.ssh), 'the door again', 25)
+        finally: chat.kill(); chat.wait()
+        self.until(lambda: not watchers(), 'the watch to end', 25)
+
+    def test_stay(self):
+        """The doors that AndCode opens when it starts. Chats leave them alone, and take over when they are gone."""
+        start = lambda *a, **e: subprocess.Popen([ROOT + '/andcode/andchat-server', *a], env={**self.env, **e}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stay, chat = start('stay'), subprocess.Popen(['sleep', '99'])
+        try:
+            self.until(lambda: os.path.exists(self.conf + '/web.pid') and answers(self.ssh) and answers(self.web), 'both doors')
+            self.assertEqual(self.pid('stay'), stay.pid)
+            self.assertEqual(start('stay').wait(10), 0, 'a second one is not needed')
+            start('quiet', CLAUDE_PID=str(chat.pid)).wait(10)
+            time.sleep(1); stay.kill(); stay.wait()
+            os.kill(self.pid('ssh'), 9); self.until(lambda: not answers(self.ssh), 'the closed door')
+            self.until(lambda: answers(self.ssh), 'the chat to open the door', 45)
+        finally:
+            for p in (stay, chat): p.kill(); p.wait()
+
+
+class Pairing(Phone):
+    def setUp(self):
+        super().setUp()
+        self.port = free_port()
+        os.makedirs(self.home + '/.config/andchat')
+        with open(self.home + '/.config/andchat/ports', 'w') as h: h.write(f'SSH=9 PAIR={self.port}\n')
+        self.server = subprocess.Popen([sys.executable, '-I', ROOT + '/andcode/pair.py'], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.line = next(l.strip() for l in self.server.stdout if 'curl' in l)
+        self.termux = {'HOME': self.dir + '/termux', 'PREFIX': self.dir + '/com.termux/usr', 'PATH': self.env['PATH'], 'LANG': 'C.UTF-8'}
+        os.makedirs(self.termux['HOME']); os.makedirs(self.termux['PREFIX'] + '/bin')
+
+    def tearDown(self): self.server.kill(); self.server.wait(); self.server.stdout.close(); super().tearDown()
+    def paste(self, line, **env): return subprocess.run(['bash', '-c', line], env={**self.termux, **env}, capture_output=True, text=True, timeout=60)
+
+    @unittest.skipUnless(os.path.exists('/etc/dropbear/dropbear_ed25519_host_key'), 'needs the key that setup.sh makes')
+    def test_one_line_connects(self):
+        self.assertIn('Paste this line in Termux', self.paste(self.line, PREFIX='/usr').stdout)
+        r = self.paste(self.line)
+        self.assertIn('Ready. Type: andchat', r.stdout, r.stderr)
+        with open(self.termux['HOME'] + '/.ssh/andchat_ed25519.pub') as a, open(self.home + '/.ssh/authorized_keys') as b: self.assertEqual(a.read(), b.read())
+        with open(self.termux['HOME'] + '/.ssh/andchat_known_hosts') as h: self.assertRegex(h.read(), r'^\[127\.0\.0\.1\]:9 ssh-ed25519 AAAA\S+\n$')
+        with open(self.termux['HOME'] + '/.termux/termux.properties') as h: self.assertIn('KEYBOARD', h.read())
+        self.assertTrue(os.access(self.termux['PREFIX'] + '/bin/andchat', os.X_OK)); self.assertGreater(os.path.getsize(self.termux['HOME'] + '/.termux/font.ttf'), 10 ** 6)
+        self.assertEqual(self.server.wait(10), 0); self.assertIn('Termux is connected', self.server.stdout.read())
+
+    @unittest.skipUnless(os.path.exists('/etc/dropbear/dropbear_ed25519_host_key'), 'needs the key that setup.sh makes')
+    def test_wrong_code_gets_nothing(self):
+        base = f'127.0.0.1:{self.port}'
+        self.assertIn('wrong or too old', self.paste(f'curl -sS {base}/abcdef | bash').stdout)
+        self.assertEqual(self.paste(f'curl -s -o /dev/null -w "%{{http_code}}" --data-binary "{KEY}" {base}/abcdef/key').stdout, '404')
+        self.assertFalse(os.path.exists(self.home + '/.ssh/authorized_keys'))
+        self.paste(f'for i in $(seq 40); do curl -s {base}/x$i -m 2 >/dev/null || break; done'); self.assertEqual(self.server.wait(10), 1)
+
+    @unittest.skipUnless(os.path.exists('/etc/dropbear/dropbear_ed25519_host_key'), 'needs the key that setup.sh makes')
+    def test_own_settings_are_kept(self):
+        os.makedirs(self.termux['HOME'] + '/.termux')
+        for f, t in (('font.ttf', 'my font'), ('termux.properties', "extra-keys = [['A']]\n")):
+            with open(f"{self.termux['HOME']}/.termux/{f}", 'w') as h: h.write(t)
+        self.assertIn('Ready', self.paste(self.line).stdout)
+        with open(self.termux['HOME'] + '/.termux/termux.properties') as h: self.assertEqual(h.read(), "extra-keys = [['A']]\n")
+        with open(self.termux['HOME'] + '/.termux/font.ttf.before-andchat') as h: self.assertEqual(h.read(), 'my font')
+
+
+class Termux(Phone):
+    """The andchat command of Termux, with a stand-in for ssh."""
+    def setUp(self):
+        super().setUp()
+        self.port = free_port()
+        os.makedirs(self.home + '/.ssh'); os.makedirs(self.dir + '/usr/bin')
+        with open(self.home + '/.ssh/andchat_known_hosts', 'w') as h: h.write(f'[127.0.0.1]:{self.port} ssh-ed25519 AAAA\n')
+        self.env['PREFIX'] = self.dir + '/usr'
+        # Without a terminal: the look why a connection broke, or the newest version of the command. With one: it breaks the first time.
+        self.program('ssh', f"""case "$*" in *termux-andchat) echo "the newest"; exit;; *" -t "*) ;; *) exit 0;; esac
+            case "$*" in *update*) exit 0;; esac
+            [ ! -e {self.dir}/broke ] || {{ echo "CONNECTED $*"; read _; exit 3; }}
+            touch {self.dir}/broke; printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033[?25l\\033[2;9rFULL SCREEN'; sleep 1; exit 255""")
+
+    def program(self, name, text):
+        with open(f'{self.dir}/bin/{name}', 'w') as h: h.write('#!/bin/sh\n' + text + '\n')
+        os.chmod(f'{self.dir}/bin/{name}', 0o755)
+
+    def test_broken_connection(self):
+        with socket.create_server(('127.0.0.1', self.port)):
+            self.run_on_screen('bash', ROOT + '/termux/andchat', 'two words', 'x')
+            self.see('FULL SCREEN'); s = self.see('CONNECTED')
+            self.assertIn('Connection lost', s); self.assertNotIn('FULL SCREEN', s); self.assertIn("/usr/local/bin/andchat two\\ words x", s.replace('\n', ''))
+            self.assertEqual(self.outer('display-message', '-p', '-t', 'o', '#{alternate_on} #{mouse_any_flag} #{cursor_flag} #{scroll_region_upper}').stdout, '0 0 1 0\n')
+            self.keys('Enter'); self.see('LEFT 3')
+
+    def test_waits_for_andcode(self):
+        open(self.dir + '/broke', 'w').close(); self.program('am', f'echo "$*" >{self.dir}/am')
+        self.run_on_screen('bash', ROOT + '/termux/andchat'); s = self.see('Tools > Terminal.')
+        self.assertTrue(all(len(l) < 47 for l in s.split('\n')), s)  # no line is broken in the middle of a word
+        self.keys('Enter'); self.until(lambda: os.path.exists(self.dir + '/am'), 'AndCode to be opened')
+        with socket.create_server(('127.0.0.1', self.port)): self.see('CONNECTED')
+
+    def test_update_renews_this_command(self):
+        with socket.create_server(('127.0.0.1', self.port)):
+            self.run_on_screen('bash', ROOT + '/termux/andchat', 'update'); self.see('LEFT 0')
+        with open(self.dir + '/usr/bin/andchat') as h: self.assertEqual(h.read(), 'the newest\n')
+
+
+class AndCodeTerminal(Phone):
+    def test_numbered_list_without_tmux(self):
+        self.chat(A, 'you: a question'); self.chat(B, 'you: b question', age=500)
+        self.env.pop('SSH_CONNECTION')
+        self.open(CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN='1'); s = self.see('Number'); self.assertIn('2  b question', s); self.assertIn('3  Start a new', s)
+        self.type('2\n'); self.see(f'FAKE claude {B}'); self.type('/exit\n'); self.until(lambda: self.screen().count('Number') == 2, 'the list again'); self.type('\n'); self.see('LEFT 0'); self.assertEqual(self.tabs(), [])
+
+
+def run_all():
+    """Every test in its own process, six at a time: a phone has the cores, and the tests mostly wait."""
+    from concurrent.futures import ThreadPoolExecutor
+    names = ['.'.join(t.id().split('.')[-2:]) for s in unittest.defaultTestLoader.loadTestsFromModule(sys.modules['__main__']) for t in s]
+    def one(name): return name, subprocess.run([sys.executable, '-I', os.path.abspath(__file__), name], capture_output=True, text=True)
+    bad = 0
+    with ThreadPoolExecutor(6) as pool:
+        for name, r in pool.map(one, names):
+            print('ok  ' if r.returncode == 0 else 'FAIL', name, flush=True)
+            if r.returncode: bad += 1; print(r.stderr)
+    print(f'{len(names) - bad} of {len(names)} tests passed')
+    return bad > 0
+
+if __name__ == '__main__': sys.exit(run_all()) if len(sys.argv) == 1 else unittest.main()

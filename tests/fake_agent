@@ -1,0 +1,19 @@
+#!/bin/bash
+# Stand-in for claude, codex and opencode in the tests. It keeps a status file and a chat file like the real Claude does.
+NAME=${0##*/}; ID=; STATUS=${FAKE_STATUS:-idle}; ENTRY=${FAKE_ENTRY:-cli}
+while [ $# -gt 0 ]; do case "$1" in --resume|--session-id|resume|--session) ID=$2; shift;; esac; shift; done
+[ "${ID:0:4}" != dead ] || { echo "No conversation found with session ID: $ID"; exit 1; }
+F=$HOME/.claude/sessions/$$.json; mkdir -p "${F%/*}"
+read -r S < /proc/$$/stat; S=${S##*) }; set -- $S; START=${20}
+TAB=; [ -z "$TMUX" ] || TAB=$(tmux display-message -p '#{session_name}:#{window_id}.#{pane_id}')
+status() { printf '{"pid":%s,"sessionId":"%s","cwd":"%s","startedAt":%s,"procStart":"%s","entrypoint":"%s","tmux":"%s","status":"%s"}' $$ "$ID" "$PWD" "$(date +%s)000" "$START" "$ENTRY" "$TAB" "$1" > "$F"; }
+say() { local f=$HOME/.claude/projects/fake/$ID.jsonl
+  printf '{"type":"%s","entrypoint":"%s","timestamp":"%s","cwd":"%s","message":{"role":"%s","content":"%s"}}\n' "$1" "$ENTRY" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$PWD" "$1" "$2" >> "$f"; }
+[ "$NAME" != claude ] || { status "$STATUS"; trap 'rm -f "$F"; exit 143' TERM HUP; }
+echo "FAKE $NAME $ID in $PWD"
+while :; do
+  read -r -t 1 LINE; r=$?
+  [ $r -le 128 ] || continue
+  [ $r = 0 ] || sleep 1
+  case "$LINE" in "") ;; /exit) rm -f "$F"; exit 0;; /switch\ *) ID=${LINE#* }; status idle; echo "NOW $ID";; crash) rm -f "$F"; exit 7;; *) say user "$LINE"; say assistant "Answer to $LINE"; echo "SAID $LINE";; esac
+done

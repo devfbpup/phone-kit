@@ -1,46 +1,571 @@
-#!/bin/bash
-# Open an AndCode Claude chat full screen, in tmux, so several terminals can show the same live chat.
-#   andchat            menu of Claude, Codex and OpenCode chats, newest first (new ones appear by themselves)
-#   andchat new        start a new chat    andchat newest   open the newest chat
-#   andchat ID         open one chat       andchat list     only show the list
-#   andchat web        browser address     andchat addkey 'ssh-ed25519 AAAA...'   let another SSH app in
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8
-C=/root/.config/andchat
-name() { [ "$1" = claude ] && echo "chat-${2:0:8}" || echo "$1-${2: -8}"; }
-A=${1:-}
-case "$A" in
-  list) andchat-list | while IFS=$'\t' read -r t i d m c; do echo "$d  $t  $i  ${m:0:40}"; done; exit;;
-  web) echo "http://127.0.0.1:7681/$(cat $C/web-secret)/"; exit;;
-  addkey) printf '%s\n' "${2:-}" | ssh-keygen -l -f - || { echo "That is not a public key."; exit 1; }
-    umask 077; mkdir -p /root/.ssh; printf '%s\n' "$2" >> /root/.ssh/authorized_keys; echo "Added."; exit;;
-  ""|menu) mapfile -t L < <(andchat-list)
-    W=$(( $(tput cols 2>/dev/null || echo 50) - 6 )); echo; echo "Your chats, newest first"; echo
-    for k in "${!L[@]}"; do IFS=$'\t' read -r t i d m c <<<"${L[$k]}"
-      o=; tmux has-session -t "=$(name "$t" "$i")" 2>/dev/null && o="  (open)"
-      f=; [ "$c" = /workspace ] || f="  ${c#/workspace/}"
-      printf '%3d  %s\n     %s  %s%s%s\n' $((k+1)) "${m:0:$W}" "$t" "$d" "$f" "$o"; done
-    echo; echo "  n  Start a new Claude chat"; echo
-    read -rp "Number, n, or Enter for the newest: " A || exit 1
-    case "$A" in n|N) A=new;; "") A=newest;; q|Q) exit;;
-      *) [[ $A =~ ^[0-9]{1,2}$ ]] && ((10#$A >= 1 && 10#$A <= ${#L[@]})) || { echo "No such number."; exit 1; }
-         IFS=$'\t' read -r _ A _ <<<"${L[$((10#$A-1))]}";; esac;;
-esac
-case "$A" in
-  new) T=claude; ID=$(cat /proc/sys/kernel/random/uuid); D=/workspace;;
-  newest) IFS=$'\t' read -r T ID _ _ D < <(andchat-list);;
-  *) IFS=$'\t' read -r T ID _ _ D < <(andchat-list | awk -F'\t' -v i="$A" '$2==i');;
-esac
-[[ ${ID:-} =~ ^[A-Za-z0-9_-]{8,64}$ ]] || { echo "No such chat. Try: andchat   or: andchat new"; exit 1; }
-case "$T" in
-  claude) RUN="claude --resume $ID"; [ "$A" = new ] && RUN="claude --session-id $ID";;
-  codex) RUN="codex resume $ID --no-daemon";;
-  opencode) RUN="opencode --session $ID";;
-esac
-# Same settings AndCode gives Claude. The approval wait is longer because you answer in the terminal.
-export USE_BUILTIN_RIPGREP=0 JAVA_HOME=/usr/lib/jvm/java-17-openjdk SHELL=/bin/bash
-export CLAUDE_CODE_DISABLE_AUTOUPDATER=1 CLAUDE_CODE_NO_FLICKER=1 ANDCODE_PERMISSION_TIMEOUT_SEC=3500
-[ -n "${TERM:-}" ] && [ "$TERM" != dumb ] || export TERM=xterm-256color
-unset TMUX
-cd "$D" || exit 1
-# PATH is set again inside because an already running tmux keeps its old one.
-exec tmux -u new-session -A -s "$(name "$T" "$ID")" "export PATH='$PATH'; $RUN"
+#!/usr/bin/python3 -IS
+"""andchat: your AndCode chats (Claude, Codex, OpenCode) full screen in any terminal app on this phone.
+
+  andchat               all chats: tap one to open it, or type to search everything said in them
+  andchat WORDS         the same list, already searching
+  andchat new [FOLDER]  start a new Claude chat
+  andchat newest        open the chat used last
+  andchat ID            open one chat (the short ID from "andchat list" is enough)
+  andchat live [ID]     watch a chat live, view only
+  andchat list [WORDS]  only print the list
+  andchat close ID      close a chat that is open here; it stays saved
+  andchat web           address for a browser on this phone (keep it private)
+  andchat addkey KEY    let another SSH app in
+  andchat update        get the newest version
+
+In a chat: tap "‹ Chats" at the top or press Ctrl+Q to come back to the list. The chat keeps running.
+In the list: Enter opens, Tab shows or hides the preview, Ctrl+X closes a chat, Esc goes back.
+"""
+import collections, errno, glob, json, os, re, select, shlex, signal, subprocess, sys, time
+
+HOME = os.environ.get('HOME') or '/root'
+CLAUDE = os.environ.get('CLAUDE_CONFIG_DIR') or HOME + '/.claude'
+CODEX = os.environ.get('CODEX_HOME') or HOME + '/.codex'
+OPENCODE = (os.environ.get('XDG_DATA_HOME') or HOME + '/.local/share') + '/opencode/opencode.db'
+CONF = HOME + '/.config/andchat'
+START = os.environ.get('ANDCHAT_DIR') or ('/workspace' if os.path.isdir('/workspace') else HOME)
+ME = f'{shlex.quote(sys.executable)} -IS {shlex.quote(os.path.abspath(__file__))}'
+# AndCode's own Terminal cannot show full-screen programs or feel taps: there it is a numbered list, without tmux.
+PLAIN = os.environ.get('CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN') == '1' and not os.environ.keys() & {'TMUX', 'SSH_CONNECTION'}
+if '/usr/local/bin' not in os.environ.get('PATH', '').split(':'):  # an SSH login gets a shorter PATH
+    os.environ['PATH'] = f'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:{HOME}/.local/bin'
+os.environ.setdefault('LANG', 'C.UTF-8')
+TERM = os.environ.get('TERM') or 'dumb'
+if TERM == 'dumb' or not any(os.path.exists(f'{d}/{TERM[0]}/{TERM}') for d in ('/etc/terminfo', '/usr/share/terminfo', '/lib/terminfo')):
+    os.environ['TERM'] = 'xterm-256color'  # an SSH app can have a terminal type that is not known here
+OFF, BOLD, DIM, GREEN, YELLOW, PINK, CYAN = (f'\033[{n}m' for n in (0, 1, 2, 32, 33, 35, 36))
+UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+QUOTED = rb':\s*("(?:[^"\\]|\\.)*")'
+SPOKEN = re.compile(rb'"type":\s*"(?:user|assistant|message|queued_command)"')
+Chat = collections.namedtuple('Chat', 'tool id time title cwd file')
+
+
+# ---- reading chats (nothing in this part writes) ----
+
+def clean(t):
+    """Chat text must not be able to send control codes to the terminal."""
+    t = re.sub(r'<system-reminder>.*?</system-reminder>', '', t, flags=re.S)
+    return re.sub('[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]', '', t).strip()
+
+def one(t, n=150):
+    t = ' '.join(clean(t).split())
+    return t if len(t) <= n else t[:n] + '…'
+
+def typed(t):
+    """The text of a 'user' entry, or '' when a program wrote it: results and settings are passed on that way too."""
+    t = clean(t)
+    if name := re.search(r'<command-name>(.*?)</command-name>', t, re.S):
+        args = re.search(r'<command-args>(.*?)</command-args>', t, re.S)
+        return f'{name[1]} {args[1] if args else ""}'.strip()
+    tag = re.match(r'<([\w-]+)[^>]*>', t)
+    return '' if t.startswith('# AGENTS') or tag and t.endswith(f'</{tag[1]}>') else t
+
+def say(line):
+    """What one line of a Claude or Codex chat file says: [(who, text)], who is user, assistant or tool."""
+    try: d = json.loads(line)
+    except ValueError: return []
+    if not isinstance(d, dict) or d.get('isMeta') or d.get('isSidechain') or d.get('isCompactSummary'): return []
+    kind, p = d.get('type'), d.get('payload') or d.get('attachment') or d.get('message') or {}
+    if kind == 'response_item' and p.get('type') in ('function_call', 'custom_tool_call', 'local_shell_call'):
+        return [('tool', one(f"{p.get('name') or 'shell'}: {p.get('arguments') or p.get('input') or p.get('action') or ''}"))]
+    if kind in ('user', 'assistant'): who, parts = kind, p.get('content')
+    elif kind == 'response_item' and p.get('type') == 'message': who, parts = p.get('role'), p.get('content')
+    elif kind == 'attachment' and p.get('type') == 'queued_command' and p.get('commandMode') == 'prompt':
+        who, parts = 'user', p.get('prompt')  # sent while Claude was still working
+    else: return []
+    out = []
+    for x in [{'type': 'text', 'text': parts}] if isinstance(parts, str) else parts or []:
+        if not isinstance(x, dict): continue
+        if x.get('type') in ('text', 'input_text', 'output_text') and who in ('user', 'assistant'):
+            out.append((who, (typed if who == 'user' else clean)(x.get('text') or '')))
+        elif x.get('type') == 'tool_use':
+            i = x.get('input') or {}
+            what = next((i[k] for k in ('description', 'file_path', 'query', 'url', 'command') if i.get(k)), '')
+            out.append(('tool', one(f"{x.get('name')}: {what}")))
+        elif x.get('type') == 'tool_result' and x.get('is_error'): out.append(('tool', 'last step reported an error'))
+    return [x for x in out if x[1]]
+
+def opencode(sql, *args):
+    """Rows from OpenCode's database. Its tables differ between versions, so a missing one is no error."""
+    if not os.path.exists(OPENCODE): return []
+    import sqlite3
+    try:
+        db = sqlite3.connect(f'file:{OPENCODE}?mode=ro', uri=True, timeout=3)
+        try: return db.execute(sql, args).fetchall()
+        finally: db.close()
+    except sqlite3.Error: return []
+
+def said(c, words=()):
+    """What you and the agent said in a chat, oldest first. With words: only lines that have one of them."""
+    if c.tool == 'opencode':
+        found = opencode("""select 'user', json_extract(m.data, '$.text'), m.seq, 0 from session_message m
+            where m.session_id = ?1 and m.type = 'user' union all
+            select 'assistant', json_extract(p.data, '$.text'), m.seq, p.ordinal from session_part p
+            join session_message m on m.id = p.message_id where p.session_id = ?1 and p.type = 'text' order by 3, 4""", c.id)
+        found = found or opencode("""select json_extract(m.data, '$.role'), json_extract(p.data, '$.text') from part p
+            join message m on m.id = p.message_id where p.session_id = ?1 and json_extract(p.data, '$.type') = 'text'
+            order by p.time_created, p.id""", c.id)
+        yield from ((r[0], clean(r[1])) for r in found if r[1])
+    elif c.file:
+        keys = [json.dumps(w, ensure_ascii=False)[1:-1].encode() for w in words]
+        latin = all(w.isascii() for w in words)
+        with open(c.file, 'rb') as h:
+            for l in h:
+                low = l.lower() if latin else l.decode('utf-8', 'replace').lower().encode()
+                if (not keys or any(k in low for k in keys)) and SPOKEN.search(l) and b'"type":"tool_result"' not in l:
+                    yield from (x for x in say(l) if x[0] != 'tool')
+
+def backwards(f):
+    """Lines of a file, last one first, so that long chats stay quick."""
+    with open(f, 'rb') as h:
+        pos, rest = h.seek(0, 2), b''
+        while pos:
+            step = min(1 << 17, pos)
+            pos -= step
+            h.seek(pos)
+            rest, *lines = (h.read(step) + rest).split(b'\n')
+            yield from reversed(lines)
+        yield rest
+
+def about(f):
+    """Title and folder of a chat file."""
+    title = cwd = ''
+    with open(f, 'rb') as h:
+        for n, l in enumerate(h):
+            if not cwd and (m := re.search(b'"cwd"' + QUOTED, l)): cwd = json.loads(m[1])
+            if not title and SPOKEN.search(l): title = next((t for who, t in say(l) if who == 'user' and t[0] != '/'), '')
+            if title and cwd or n > 3000: break
+        h.seek(max(0, h.seek(0, 2) - 65536))
+        end = h.read()
+    for key in (b'"customTitle"', b'"aiTitle"'):  # a name given to the chat is repeated near the end of the file
+        if m := re.findall(key + QUOTED, end): return json.loads(m[-1]) or title, cwd
+    return title, cwd
+
+def files():
+    """Chat files as (time, tool, ID, file)."""
+    for tool, base, name in (('claude', CLAUDE + '/projects/*/*.jsonl', '/'), ('codex', CODEX + '/sessions/*/*/*/*.jsonl', '-')):
+        for f in glob.glob(base):
+            if m := re.search(f'{name}({UUID})\\.jsonl$', f):
+                try: yield os.path.getmtime(f), tool, m[1], f
+                except OSError: pass
+
+def index():
+    """Every chat as (time, tool, ID, file or (title, folder)), newest first."""
+    found = list(files())
+    for table in ('session_v2', 'session'):
+        for i, title, cwd, t in opencode(f'select id, title, directory, time_updated from {table} where parent_id is null and time_archived is null'):
+            found.append((t / 1000, 'opencode', i, (title, cwd)))
+    known = {x[2] for x in found}  # a chat that was just opened has no file until something is said in it
+    found += [(p.get('startedAt', 0) / 1000, 'claude', i, ('', p.get('cwd'))) for i, p in now().claude.items() if i not in known]
+    return sorted(found, key=lambda x: x[0], reverse=True)
+
+def chats(found=None):
+    """Chats, newest first. Titles are read one at a time, so a caller that needs only a few stays quick."""
+    names, seen = {}, set()
+    try:
+        with open(CODEX + '/session_index.jsonl') as h: names = {d['id']: d.get('thread_name') for d in map(json.loads, h)}
+    except (OSError, ValueError, KeyError, TypeError): pass
+    for t, tool, i, src in index() if found is None else found:
+        if i in seen: continue
+        seen.add(i)
+        try: title, cwd = src if isinstance(src, tuple) else about(src)
+        except (OSError, ValueError): continue
+        title = one(names.get(i) or title or '', 120)
+        if title or i in now().claude:
+            yield Chat(tool, i, t, title or 'New chat, nothing said yet', cwd or START, src if isinstance(src, str) else '')
+
+def find(text):
+    """The chat with this ID. The start or end of an ID is enough when only one chat has it."""
+    if not re.fullmatch(r'[\w-]{6,64}', text): return None
+    all_ = {x[2]: x for x in reversed(index())}
+    hits = [all_[text]] if text in all_ else [x for i, x in all_.items() if i.startswith(text) or i.endswith(text)]
+    return next(chats(hits), None) if len(hits) == 1 else None
+
+def search(query):
+    """Chats with all the words, and the message that fits best. First those with the words in the title."""
+    words, titled, spoken = query.lower().split(), [], []
+    if not words: return ((c, '') for c in chats())
+    for c in chats():
+        label = f'{c.title} {c.tool} {folder(c)}'.lower()
+        missing = {w for w in words if w not in label}
+        if not missing: titled.append((c, '')); continue
+        best, most, seen = '', 0, set()
+        for _, text in said(c, words):
+            low = text.lower()
+            has = {w for w in words if w in low}
+            if has and len(has) >= most: best, most = text, len(has)  # the newest message with most of the words
+            seen |= has
+        if missing <= seen: spoken.append((c, best))
+    return titled + spoken
+
+
+# ---- what is open now ----
+
+def tmux(*args): return subprocess.run(('tmux', *args), capture_output=True, text=True)
+
+def tab_name(tool, i): return 'chat-' + i[:8] if tool == 'claude' else f'{tool}-{i[-8:]}'
+
+def stat(pid):
+    """Fields of /proc/PID/stat from the third one on, or [] when the process is gone."""
+    try:
+        with open(f'/proc/{pid}/stat') as h: s = h.read().rsplit(')', 1)[1].split()
+        return [] if s[0] == 'Z' else s
+    except OSError: return []
+
+class Now:
+    """tabs: tmux sessions. claude: running Claude processes by chat ID; 'tab' is empty for one that is not in tmux."""
+    def __init__(self):
+        self.tabs, self.claude = set(tmux('list-sessions', '-F', '#{session_name}').stdout.split('\n')) - {''}, {}
+        for f in glob.glob(CLAUDE + '/sessions/*.json'):  # Claude keeps one such file per running process
+            try:
+                with open(f) as h: p = json.load(h)
+                s, i, tab = stat(int(p['pid'])), p['sessionId'], (p.get('tmux') or '').split(':')[0]
+            except (OSError, ValueError, KeyError, TypeError): continue
+            if not s or str(p.get('procStart', s[19])) != s[19]: continue
+            want = tab_name('claude', i)
+            if tab in self.tabs and tab != want and re.fullmatch('chat-[0-9a-f]{8}', tab) and want not in self.tabs:
+                tmux('rename-session', '-t', '=' + tab, want)  # /clear or /resume put another chat in this tab
+                self.tabs ^= {tab, want}
+                tab = want
+            p['tab'] = tab if tab in self.tabs else ''
+            if p['tab'] or not self.claude.get(i, {}).get('tab'): self.claude[i] = p
+            if p.get('entrypoint') == 'sdk-cli': self.claude[i].setdefault('app', p)
+
+LOOKED = []
+def now():
+    """What is open, looked up once per step; LOOKED.clear() starts a new step."""
+    if not LOOKED: LOOKED.append(Now())
+    return LOOKED[0]
+
+def state(c):
+    """Color and words for what a chat is doing, empty when it is not open."""
+    p = now().claude.get(c.id)
+    if not p: return (GREEN, 'open') if tab_name(c.tool, c.id) in now().tabs else ('', '')
+    color, word = {'busy': (YELLOW, 'working'), 'waiting': (PINK, 'needs you')}.get(p.get('status'), (GREEN, 'open'))
+    return color, word + ('' if p['tab'] else ' in AndCode' if p.get('entrypoint') == 'sdk-cli' else ' in another terminal')
+
+def folder(c):
+    return '' if c.cwd == START else c.cwd.removeprefix(START + '/')
+
+def ago(t):
+    s = max(0, int(time.time() - t))
+    if s < 86400: return 'just now' if s < 60 else f'{s // 60} min ago' if s < 3600 else f'{s // 3600} h ago'
+    return time.strftime('%d %b' if s < 3e7 else '%d %b %Y', time.localtime(t))
+
+
+# ---- showing chats ----
+
+def mark(t, words, base=''):
+    """Text with the words you search for in color."""
+    if not words: return t
+    return re.sub('|'.join(map(re.escape, sorted(words, key=len, reverse=True))), lambda m: f'{OFF}{BOLD}{YELLOW}{m[0]}{OFF}{base}', t, flags=re.I)
+
+def around(text, words, width):
+    """The part of a text around the first of the words."""
+    t = ' '.join(text.split())
+    at = max(0, min((i for i in map(t.lower().find, words) if i >= 0), default=0) - width // 3)
+    at = t.rfind(' ', 0, at) + 1  # start with a whole word
+    return ('…' if at else '') + t[at:at + width] + ('…' if at + width < len(t) else '')
+
+def rows(query, width):
+    """The list for the menu: tool, ID, then the lines to show. Entries end with NUL."""
+    words = query.lower().split()
+    if not words: yield f'new\tnew\t{GREEN}+ Start a new Claude chat{OFF}\0'
+    for n, (c, text) in enumerate(search(query)):
+        if n == 50: break
+        quote = f'\n  {DIM}{mark(around(text, words, width - 6), words, DIM)}{OFF}' if text else ''
+        info = ' · '.join(x for x in (ago(c.time), mark(folder(c), words, DIM)) if x)
+        yield f'{c.tool}\t{c.id}\t{mark(c.title, words)}{quote}\n  {CYAN}{c.tool}{OFF} {DIM}{info}{OFF} {" ".join(state(c))}{OFF}\0'
+
+def put(items, words=()):
+    for who, t in items:
+        if who == 'user': print(f'\n{BOLD}{GREEN}You ›{OFF} {BOLD}{mark(t, words, BOLD)}{OFF}')
+        elif who == 'assistant': print(f'\n{CYAN}●{OFF} {mark(t, words)}')
+        else: print(f'{DIM}  ⚙ {t}{OFF}')
+    sys.stdout.flush()
+
+def preview(i, query=''):
+    """The last messages of a chat, or the messages that have the words you search for."""
+    if i == 'new': return print(f'Starts an empty Claude chat in {START}.')
+    c, words, items = find(i), query.lower().split(), []
+    if not c: return
+    if words:
+        hits = [(sum(w in t.lower() for w in words), who, t) for who, t in said(c, words)]
+        most = max((n for n, *_ in hits), default=0)
+        items = [(who, around(t, words, 400)) for n, who, t in hits if n == most > 0]
+    if not items and c.file:
+        for l in backwards(c.file):
+            items[:0] = [x for x in say(l) if x[0] != 'tool']
+            if len(items) >= 6: break
+    items = (items or list(said(c)))[-6:]
+    put([(who, t if len(t) <= 700 else t[:700] + ' …') for who, t in items] or [('tool', 'Nothing said yet')], words)
+
+def live(want='', everything=False):
+    """Follow a chat on screen, view only. Without an ID it moves along to the chat that is being used."""
+    def follow(path, known):
+        with open(path, encoding='utf-8', errors='replace') as f:
+            old, buf, tick = [], '', 0
+            for l in f:
+                if l.endswith('\n'): old = (old + say(l))[-(10 ** 9 if everything else 40):]
+                else: buf = l
+            put(old)
+            print(f'\n{DIM}── live: {known[path][1]} {known[path][2][:8]} · view only · Ctrl+C to stop ──{OFF}', flush=True)
+            while True:
+                if l := f.readline():
+                    buf += l
+                    if buf.endswith('\n'): put(say(buf)); buf = ''
+                    continue
+                if not sys.stdin.isatty(): time.sleep(0.4)
+                elif select.select([sys.stdin], [], [], 0.4)[0]:
+                    if not sys.stdin.readline(): return None
+                    print(f'{DIM}This is view only. Press Ctrl+C, then type andchat to write in a chat.{OFF}', flush=True)
+                tick += 1
+                if want or tick % 5: continue
+                # A brand new chat is shown at once. An older one only after this chat was quiet for 10 s,
+                # so two chats working at the same time do not make the screen jump back and forth.
+                t, *_, other = max(files(), default=(0, path))
+                if other != path and (other not in known or t - os.path.getmtime(path) > 10): return other
+    signal.signal(signal.SIGINT, signal.default_int_handler)  # Ctrl+C must work even if the caller ignores it
+    try:
+        path = max((x for x in files() if want in ('', x[2])), default=['Nothing to watch yet. Live view shows Claude and Codex chats.'])[-1]
+        if not os.path.exists(path): return print(path)
+        while path := follow(path, {x[3]: x for x in files()}): print(f'\n{BOLD}═══ switched to another chat ═══{OFF}')
+    except KeyboardInterrupt: print()
+
+def fzf(*args, text):
+    """Run fzf full screen. Returns its exit code and the lines it prints."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith('FZF_')}  # the user's own fzf settings could break the list
+    p = subprocess.Popen(['fzf', '--read0', '--ansi', '--sync', '--layout=reverse', '--no-multi', '--cycle', '--pointer=>', '--gutter= ', '--delimiter=\t', *args],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+    out = p.communicate(''.join(text).encode())[0].decode().split('\n')
+    return p.returncode, out
+
+def width():
+    try: return os.get_terminal_size().columns
+    except OSError: return 80
+
+def has_fzf(): return not PLAIN and any(os.access(d + '/fzf', os.X_OK) for d in os.environ['PATH'].split(':'))
+
+def ask(title, *options):
+    """Let the user tap one of the options (answer, text, small text). Returns the answer, or None to go back."""
+    options += ((None, 'Back', ''),)
+    if has_fzf():
+        import textwrap
+        def fold(t, color, indent=''): return [f'{color}{x}{OFF}' for x in textwrap.wrap(t, width() - 4, initial_indent=indent, subsequent_indent=indent)]
+        code, out = fzf('--no-input', '--no-info', '--gap', '--with-nth=2..', '--accept-nth=1', '--bind=left-click:accept',
+                        '--header=\n' + textwrap.fill(title, width() - 4) + '\n ',
+                        text=(f'{n}\t' + '\n'.join(fold(t, '') + fold(small, DIM, '  ')) + '\0' for n, (_, t, small) in enumerate(options)))
+        if code in (0, 130): return options[int(out[0])][0] if code == 0 else None
+    print(f'\n{title}\n')
+    for n, (_, t, small) in enumerate(options, 1): print(f'{n:3}  {t}' + (f'\n     {DIM}{small}{OFF}' if small else ''))
+    try: n = input('\nNumber (only Enter goes back): ').strip()
+    except (EOFError, KeyboardInterrupt): return print()
+    return options[int(n) - 1][0] if n.isdecimal() and 0 < int(n) <= len(options) else None
+
+def menu(query=''):
+    """The list. Opening a chat and leaving it comes back here, until Esc."""
+    if has_fzf():  # the end of a tap can arrive between two programs: do not print it
+        import atexit, termios
+        was = termios.tcgetattr(0)
+        atexit.register(termios.tcsetattr, 0, termios.TCSANOW, was)
+        termios.tcsetattr(0, termios.TCSANOW, [*was[:3], was[3] & ~termios.ECHO, *was[4:]])
+    here = ['--disabled', '--info=inline-right', '--with-nth=3..', '--accept-nth=2', '--print-query', '--prompt=Search: ', '--header=Tap: open  Tab: preview  Esc: back',
+            '--with-shell=sh -c', f'--preview={ME} _preview {{2}} {{q}}', '--preview-window=down,45%,wrap-word,follow,noinfo,border-top,<8(hidden)',
+            '--bind=left-click:accept,enter:accept-non-empty,tab:toggle-preview',
+            f'--bind=change:reload({ME} _rows {{q}}),ctrl-r:reload({ME} _rows {{q}}),ctrl-x:execute-silent({ME} close {{2}})+reload({ME} _rows {{q}})',
+            '--bind=load:transform([ "$FZF_QUERY" ] && echo first || echo "pos(2)")', '--bind=esc:transform([ "$FZF_QUERY" ] && echo clear-query || echo abort)',
+            '--bind=click-header:transform(case $FZF_CLICK_HEADER_WORD in Tab:|preview) echo toggle-preview;; Esc:|back) echo abort;; esac)']
+    while True:
+        LOOKED.clear()
+        if has_fzf():
+            code, out = fzf(*here, '--query', query, text=rows(query, width()))
+            if code not in (0, 1): return
+            query, pick = out[0], out[1].strip() if len(out) > 1 else ''
+        else:
+            found = [c for c, _ in zip((c for c, _ in search(query)), range(20))]
+            pick = ask('Your chats, newest first', *((c.id, c.title, ' · '.join(x for x in (c.tool, ago(c.time), folder(c), state(c)[1]) if x)) for c in found),
+                       ('new', 'Start a new Claude chat', ''))
+            if not pick: return
+        if pick == 'new': new_chat()
+        elif c := pick and find(pick): open_chat(c)
+
+
+# ---- opening chats ----
+
+def tracer(pid):
+    try:
+        with open(f'/proc/{pid}/status') as h: return re.search(r'TracerPid:\s*(\d+)', h.read())[1]
+    except OSError: return '0'
+
+def carries_us(p):
+    """AndCode runs each chat in its own PRoot, which ends with the chat. True when this connection runs in there too."""
+    pids = [os.getpid(), tmux('display-message', '-p', '#{pid}').stdout.strip()]
+    for door in ('ssh', 'web'):
+        try:
+            with open(f'{CONF}/{door}.pid') as h: pids += h.read().split()[:1]
+        except OSError: pass
+    return tracer(p['pid']) in {tracer(x) for x in pids if x} - {'0'}
+
+def runs_command(p):
+    """A command that Claude left running in the background would end together with it."""
+    for d in glob.glob('/proc/[0-9]*'):
+        try:
+            if stat(d[6:])[1:2] == [str(p['pid'])]:
+                with open(d + '/cmdline', 'rb') as h:
+                    if b'shell-snapshots' in h.read(): return True
+        except OSError: pass
+    return False
+
+def settle(p):
+    """The chat is open somewhere else too, and two copies do not see each other's messages: close, copy, live or None."""
+    place = "AndCode's chat screen" if p.get('entrypoint') == 'sdk-cli' else 'another terminal'
+    watch = ('live', 'Only watch it live', '')
+    copy = ('copy', 'Open it here as well', "Then write in one place only: the two do not see each other's new messages.")
+    if p.get('status') != 'idle' or runs_command(p): return ask(f'This chat is working in {place} right now.', watch, copy)
+    if carries_us(p): return ask(f'This chat is open in {place}. It also carries this connection, so it cannot be closed there.', copy, watch)
+    return ask(f'This chat is also open in {place}.', ('close', 'Continue here', 'Closes it there. Nothing is lost: if you write there again later, it knows what was said here.'), watch)
+
+def behind(c, p):
+    """True when AndCode's chat screen wrote in this chat after our copy of it (process p) was started."""
+    for l in backwards(c.file) if c.file else ():
+        if b'"entrypoint"' not in l or not SPOKEN.search(l): continue
+        try: d = json.loads(l)
+        except ValueError: continue
+        if d.get('type') in ('user', 'assistant') and d.get('entrypoint'):
+            return d['entrypoint'] == 'sdk-cli' and d.get('timestamp', '') > time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(p.get('startedAt', 0) / 1000))
+    return False
+
+def end(p):
+    """Close a Claude process politely. Everything said is already saved."""
+    try: os.kill(p['pid'], signal.SIGTERM)
+    except OSError: pass
+    for _ in range(80):
+        if not stat(p['pid']): return True
+        time.sleep(0.1)
+    return False
+
+def close(c):
+    """Close a chat that is open here. It stays saved."""
+    p = now().claude.get(c.id, {})
+    tab = p.get('tab') or tab_name(c.tool, c.id)
+    if tab not in now().tabs: return
+    tmux('kill-session', '-t', '=' + tab)
+    if p.get('tab'): end(p)
+    now().tabs.discard(tab)
+
+def new_chat(where=''):
+    d = os.path.realpath(os.path.join(START, os.path.expanduser(where)))
+    if not os.path.isdir(d): sys.exit(f'There is no folder {d}')
+    with open('/proc/sys/kernel/random/uuid') as h: open_chat(Chat('claude', h.read().strip(), time.time(), '', d, ''), new=True)
+
+def open_chat(c, new=False):
+    """Show a chat full screen. Comes back when you leave the chat or when it ends."""
+    LOOKED.clear()
+    p = now().claude.get(c.id)
+    tab = p['tab'] if p and p['tab'] else tab_name(c.tool, c.id)
+    if p and p['tab'] and p.get('status') == 'idle' and behind(c, p):  # start our copy again, so that it knows the new messages
+        close(c)
+        p = p.get('app')
+    if p and (PLAIN or tab not in now().tabs):
+        do = settle(p)
+        if do == 'live': return live(c.id)
+        if do == 'close' and not end(p): return ask('It could not be closed there. Try again in a moment.')
+        if not do: return
+    if not os.path.isdir(c.cwd): return ask(f'The folder of this chat is gone: {c.cwd}')
+    run = {'claude': ['claude', '--session-id' if new else '--resume', c.id], 'codex': ['codex', 'resume', c.id, '--no-daemon'], 'opencode': ['opencode', '--session', c.id]}[c.tool]
+    if PLAIN: return subprocess.run(run, cwd=c.cwd)
+    if tab not in now().tabs:
+        # What AndCode gives Claude too. The approval wait is longer because you answer in the terminal.
+        env = {'PATH': os.environ['PATH'], 'LANG': 'C.UTF-8', 'SHELL': '/bin/bash', 'USE_BUILTIN_RIPGREP': '0', 'CLAUDE_CODE_DISABLE_AUTOUPDATER': '1',
+               'CLAUDE_CODE_NO_FLICKER': '1', 'ANDCODE_PERMISSION_TIMEOUT_SEC': '3500', 'COLORTERM': 'truecolor', 'CLAUDE_CODE_TMUX_TRUECOLOR': '1'}
+        if os.path.isdir('/usr/lib/jvm/java-17-openjdk'): env['JAVA_HOME'] = '/usr/lib/jvm/java-17-openjdk'
+        size = os.get_terminal_size()
+        r = tmux('-u', 'new-session', '-d', '-s', tab, '-c', c.cwd, '-x', str(size.columns), '-y', str(size.lines - 1), *(x for k, v in env.items() for x in ('-e', f'{k}={v}')),
+                 'sh', '-c', '"$@" && exit; printf "\\n%s stopped with an error (%s). The chat is saved.\\nPress Enter to go back. " "$1" $?; read _', 'sh', *run)
+        if r.returncode: return ask(f'tmux could not open the chat: {r.stderr.strip()}')
+    attach(tab, '' if new else c.title)
+
+def attach(tab, title):
+    """Show a tab in this terminal, with a line on top that has a button back to the list."""
+    does = ['set-option', '-s', 'terminal-features[90]', 'xterm*:RGB', ';']  # all colors, not only 256
+    if re.match('(chat|codex|opencode)-', tab):
+        bar = '#[range=left,bg=colour25,fg=colour231,bold] ‹ Chats #[norange,default] #{?@title,#{@title},#{?#{==:#{pane_title},#{host}},New chat,#{pane_title}}}'
+        for k, v in {'@andchat': '1', '@title': title.replace('#', '##'), 'mouse': 'on', 'status': 'off' if os.path.exists(CONF + '/no-bar') else 'on',
+                     'status-position': 'top', 'status-interval': '0', 'status-style': 'bg=colour236,fg=colour250', 'status-format[0]': bar}.items():
+            does += ['set-option', '-t', f'={tab}:', k, v, ';']
+        does += ['bind-key', '-n', 'C-q', 'if-shell', '-F', '#{@andchat}', 'detach-client', 'send-keys C-q', ';',
+                 'bind-key', '-n', 'MouseDown1StatusLeft', 'if-shell', '-F', '#{@andchat}', 'detach-client', ';']
+    inside = os.environ.get('TMUX')
+    r = subprocess.run(['tmux', '-u', *does, 'switch-client' if inside else 'attach-session', '-t', '=' + tab], stderr=subprocess.PIPE, text=True)
+    if r.returncode: return ask(f'tmux could not show the chat: {r.stderr.strip()}')
+    if inside: sys.exit()
+    print('\033[A\033[2K', end='', flush=True)  # tmux's own line about leaving
+
+
+# ---- the rest ----
+
+def conf(name):
+    try:
+        with open(f'{CONF}/{name}') as h: return h.read().strip()
+    except OSError: return ''
+
+def add_key(key):
+    """Let the owner of this public key log in on the phone-only SSH door."""
+    import base64, binascii, hashlib
+    part = key.split()
+    try:
+        raw = base64.b64decode(part[1], validate=True)
+        ok = '\n' not in key.strip() and re.fullmatch(r'(ssh|ecdsa|sk)-[\w@.-]+', part[0]) and raw[4:4 + int.from_bytes(raw[:4])] == part[0].encode()
+    except (IndexError, binascii.Error): ok = False
+    if not ok: sys.exit('That is not a public key. It looks like this: ssh-ed25519 AAAA... name')
+    os.umask(0o077)
+    os.makedirs(HOME + '/.ssh', exist_ok=True)
+    with open(HOME + '/.ssh/authorized_keys', 'a+') as h:
+        h.seek(0)
+        old = h.read()
+        if part[1] not in old.split(): h.write(('\n' if old and not old.endswith('\n') else '') + ' '.join(part) + '\n')
+    print('That key was already added.' if part[1] in old.split() else 'Added.', 'SHA256:' + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip('='))
+
+def main(a):
+    cmd, rest = a[0] if a else '', [x for x in a[1:] if x != '--all']
+    text, everything = ' '.join(rest), '--all' in a
+    if cmd in ('help', '-h', '--help'): print(__doc__)
+    elif cmd == '_rows': sys.stdout.writelines(rows(text, int(os.environ.get('FZF_COLUMNS') or 80)))
+    elif cmd == '_preview': preview(*rest)
+    elif cmd == 'live' and not text: live('', everything)
+    elif cmd in ('live', 'close'):
+        c = find(text) or sys.exit('No such chat. See: andchat list')
+        if cmd == 'live': live(c.id, everything)
+        else: close(c)
+    elif cmd == 'web':
+        port = re.search(r'\bWEB=(\d+)', conf('ports'))
+        print(f"http://127.0.0.1:{port[1] if port else 7681}/{conf('web-secret') or sys.exit('Not set up yet: run setup.sh first.')}/")
+    elif cmd == 'addkey': add_key(text)
+    elif cmd == 'update':
+        src = conf('source') or sys.exit('Run andcode/setup.sh in the phone-kit folder once.')
+        # Two more places where this phone's GitHub sign-in can be, read only: the file where AndCode saves the one from its
+        # settings (git gets that one only inside AndCode), and gh.
+        saved = 'credential.helper=!f() { [ "$1" != get ] || git credential-store get; }; f'
+        if subprocess.run(['git', '-C', src, '-c', saved, '-c', 'credential.helper=!gh auth git-credential', 'pull', '--ff-only'], env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'}).returncode:
+            sys.exit("Could not get the newest version, see above. If it is about a username: type  gh auth login  in AndCode's terminal first.")
+        os.execvp('sh', ['sh', src + '/andcode/setup.sh', 'update'])
+    elif cmd == 'list' or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        c = None
+        for c, _ in search(text if cmd == 'list' else ' '.join(a)):
+            print(f'{c.id[:8] if c.tool == "claude" else c.id[-8:]}  {ago(c.time):10}  {c.tool:8}  {c.title}' + ''.join(f'  [{x}]' for x in (folder(c), state(c)[1]) if x))
+        if not c: sys.exit('No chats with these words.' if text or cmd != 'list' else 'No chats yet. Start one with: andchat new')
+    elif cmd == 'new': new_chat(text)
+    elif cmd == 'newest': open_chat(next(chats(), None) or sys.exit('No chats yet. Start one with: andchat new'))
+    elif c := len(a) == 1 and find(cmd): open_chat(c)
+    else: menu('' if a == ['menu'] else ' '.join(a))
+
+if __name__ == '__main__':
+    try: main(sys.argv[1:])
+    except BrokenPipeError: os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+    except KeyboardInterrupt: sys.exit(130)
+    except OSError as e:
+        if e.errno != errno.ENOSYS: raise
+        # AndCode stopped the chat that carries this connection. Nothing works in here any more, and the login server
+        # would not even notice that this program ends. So end the server's side of it too: then Termux connects again.
+        if os.getppid() > 1: os.kill(os.getppid(), signal.SIGKILL)
+        os._exit(255)
