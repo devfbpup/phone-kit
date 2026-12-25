@@ -47,7 +47,7 @@ def hook(event, **more):
 def tell():
     """The commands. The real one needs some seconds for that."""
     time.sleep(float(env.get('FAKE_THINK', 0)))
-    with open(home + '/asked-for-commands', 'a') as h: h.write(os.getcwd() + '\n')
+    with open(home + '/asked-for-commands', 'a') as h: h.write('told\n')
     known = [('compact', ['squeeze'], '[what to keep]', 'Free up context by summarizing the conversation so far'), ('clear', ['reset', 'new'], '', 'Start a new session with empty context'),
              ('context', [], '', 'Show current context usage'), ('effort', [], '<low|high|max>', "Set the model's effort level"), ('model', [], '<model>', 'Set the AI model'),
              ('config', ['settings'], 'key=value', 'Set a setting by key'), ('_inner', [], '', 'Not for people'), ('agents', [], '', '(removed) Ask Claude')]
@@ -55,6 +55,18 @@ def tell():
     out({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': 'commands', 'response': {
         'commands': [{'name': n, 'aliases': a, 'argumentHint': h, 'description': d, 'builtin': True} for n, a, h, d in known] + [{'name': 'my-skill', 'description': 'Something of mine. ' * 20}],
         'models': [{'value': 'opus', 'displayName': 'Opus', 'description': 'For complex work'}, {'value': 'haiku', 'displayName': 'Haiku', 'description': 'Fast'}]}}})
+
+def listed():
+    """The list of its own screen. Pressing ENTER in there would be a mistake."""
+    import tty
+    tty.setraw(0)
+    if env.get('FAKE_NEW') and 'CLAUDE_CONFIG_DIR' not in env: print('Choose the text style:\r\n  ❯ 1. Dark', end='', flush=True); time.sleep(99)
+    print('Welcome\r\n\r\n❯ ', end='', flush=True)
+    if os.read(0, 9) != b'/': os.abort()
+    with open(home + '/asked-for-commands', 'a') as h: h.write('listed\n')
+    names = ['add-dir', 'background', 'config', 'copy', 'clear', 'exit', 'resume', 'workflows'] if not os.path.exists(home + '/newer') else ['add-dir', 'brand-new', 'config']
+    print('/\r\n' + ''.join(f"{'❯' if not n else ' '} /{x:<20}About {x}\r\n" for n, x in enumerate(names)), end='', flush=True)
+    time.sleep(99)
 
 def json_lines():
     global chat
@@ -85,6 +97,12 @@ def json_lines():
             if text == '/clear':  # a new chat in the same process
                 chat = env.get('FAKE_NEXT', 'c1ea' + chat[4:]); status('idle'); out({'type': 'system', 'subtype': 'init', 'session_id': chat}); done(); continue
             if hook('UserPromptSubmit', prompt=text): done(); continue
+            if text.split(' ')[0] in ('/hidden', '/background'):
+                write('user', text)
+                with open(f'{home}/projects/fake/{chat}.jsonl', 'a') as h:
+                    h.write(json.dumps({'type': 'system', 'subtype': 'local_command', 'content': f"<local-command-stdout>{text.split(' ')[0]} isn't available in this environment.</local-command-stdout>",
+                                        'commandOutcome': {'kind': 'unavailable_headless'}, 'entrypoint': entry, 'uuid': str(time.time())}, separators=(',', ':')) + '\n')
+                done(); continue
             status('busy')
             write('user', text)
             busy = time.time() + (float(text[5:]) if text.startswith('work ') else 0.3)
@@ -120,5 +138,5 @@ def screen():
 for s in (signal.SIGTERM, signal.SIGHUP): signal.signal(s, lambda *_: leave(143))
 status(env.get('FAKE_STATUS', 'idle'))
 hook('SessionStart')
-json_lines() if lines else screen()
+json_lines() if lines else listed() if chat[:8] == '00000000' else screen()
 leave(0)

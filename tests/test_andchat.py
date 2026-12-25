@@ -568,7 +568,7 @@ class OneChat(Phone):
         p = self.andcode(A)
         self.chat(A, *(x for n in range(20) for x in (f'you: question {n}', f'claude: answer {n}')), entry='sdk-cli')
         self.open('aaaaaaaa', FAKE_THINK='1'); before = self.see('⇄ AndCode'); self.type('/'); self.see('Getting the commands'); s = self.see(' /clear')
-        self.assertIn(' /add-dir ', s); self.assertRegex(s, r'── 1-\d+ of 77 ──'); self.assertNotIn('_inner', s); self.assertNotIn('/agents', s); self.assertNotIn('answer 19', s)
+        s = self.see(' /add-dir '); self.assertRegex(self.see('of 42 ──'), r'── 1-\d+ of 42 ──'); self.assertNotIn('_inner', s); self.assertNotIn('/agents', s); self.assertNotIn('answer 19', s)
         self.type('co'); s = self.gone('/clear'); self.assertEqual(re.findall('^ (/[a-z]+)', s, re.M), ['/compact', '/context', '/config', '/copy']); self.assertIn('answer 17', s)
         self.keys('Escape'); s = self.gone('/compact'); self.assertIn('❯ /co\n', s); self.assertIn('● answer 19', s); self.keys('C-u'); self.until(lambda: self.screen() == before, 'the same screen as before')
         self.type('/squ'); self.see(' /compact (squeeze)'); self.keys('BSpace', 'BSpace', 'BSpace'); self.type('con'); self.gone('squeeze'); self.tap(' /context'); self.see('❯ /context'); self.tap(' /config'); self.see('❯ /config  key=value'); self.see("opens it in Claude Code's own")
@@ -591,7 +591,7 @@ class OneChat(Phone):
     def test_swipe_in_the_list(self):
         """It scrolls the list while that is open, and the chat otherwise."""
         def tmux(what): return subprocess.run(['tmux', 'display-message', '-p', '-t', 'chat-aaaaaaaa', what], env=self.env, capture_output=True, text=True).stdout.strip()
-        self.open('aaaaaaaa'); self.see('● first answer'); self.type('/'); self.see(' /add-dir'); self.keys('Up'); s = self.see('/my-skill'); self.assertIn('-77 of 77', s); self.keys('Down'); self.see(' /add-dir')
+        self.open('aaaaaaaa'); self.see('● first answer'); self.type('/'); self.see(' /add-dir'); self.see('of 42 ──'); self.keys('Up'); s = self.see('/my-skill'); self.assertIn('-42 of 42', s); self.keys('Down'); self.see(' /add-dir')
         self.type('\033[<65;9;9M' * 6); s = self.gone(' /add-dir'); self.assertRegex(s, '── 13-'); self.assertEqual(tmux('#{pane_in_mode}'), '0'); self.type('\033[<64;9;9M' * 9); self.see('── 1-')
         self.type('\033[<65;9;9M' * 99); self.see('/my-skill')
         self.tap('/my-skill', 2); self.see('❯ /my-skill'); s = self.see('of mine. Something'); self.assertGreater(len(re.findall('of mine', s)), 3, 'all about it'); time.sleep(0.6); self.assertEqual((tmux('#{pane_in_mode}'), 'my-skill"' in self.saved()), ('0', False), 'a double tap is one tap')
@@ -599,19 +599,31 @@ class OneChat(Phone):
         self.type('/'); self.see(' /add-dir'); self.assertEqual(tmux('#{pane_in_mode}'), '0', 'back at the end')
 
     def test_commands_are_asked_for_once(self):
-        """That takes some seconds and memory. Again only when something changed."""
+        """That takes some seconds and memory. Again only when something changed: then new ones show up, and old ones are gone."""
         def asked():
-            with open(self.home + '/.claude/asked-for-commands') as h: return len(h.readlines())
-        self.open('aaaaaaaa'); self.see('● first answer'); self.type('/'); self.see(' /clear'); self.type('comp'); self.see(' /compact'); self.assertEqual(asked(), 1); self.assertNotIn('00000000', self.cmd('list').stdout)
-        self.keys('C-u', 'C-q'); self.see('LEFT 0'); self.cmd('close', 'aaaaaaaa'); self.outer('kill-server'); self.open('aaaaaaaa'); self.see('● first answer'); self.type('/'); self.assertNotIn('Getting', self.see(' /clear')); time.sleep(1); self.assertEqual(asked(), 1)
-        self.keys('C-u', 'C-q'); self.see('LEFT 0'); self.cmd('close', 'aaaaaaaa'); self.outer('kill-server'); os.makedirs(self.home + '/.claude/commands'); self.open('aaaaaaaa'); self.see('● first answer'); self.type('/'); self.assertNotIn('Getting', self.see(' /clear')); self.until(lambda: asked() == 2, 'the new list')
-        self.until(lambda: len([p for p in self.started() if '--no-session-persistence' in running_as(p)]) == 0, 'that Claude to end')
+            with open(self.home + '/.claude/asked-for-commands') as h: return h.read().split()
+        def again(): self.keys('C-u', 'C-q'); self.see('LEFT 0'); self.cmd('close', 'aaaaaaaa'); self.outer('kill-server'); self.open('aaaaaaaa'); self.see('● first answer'); self.type('/'); return self.see(' /clear')
+        self.open('aaaaaaaa'); self.see('● first answer'); self.type('/'); self.see(' /clear'); self.see('of 42 ──'); self.type('comp'); self.see(' /compact'); self.assertEqual(asked(), ['told', 'listed']); self.assertNotIn('00000000', self.cmd('list').stdout)
+        self.assertIn('of 42 ──', again()); time.sleep(1); self.assertEqual(asked(), ['told', 'listed'])
+        for d in ('commands', 'newer'): os.makedirs(f'{self.home}/.claude/{d}')
+        self.assertNotIn('Getting', again()); self.see(' /brand-new'); self.see('of 40 ──'); self.type('co'); s = self.gone(' /clear'); self.assertNotIn('/copy', s); self.assertIn('/compact', s); self.assertEqual(asked(), ['told', 'listed'] * 2)
+        self.until(lambda: not [p for p in self.started() if '00000000-' in running_as(p)], 'those Claudes to end'); self.assertEqual([f for f in os.listdir(self.dir + '/run') if 'aaaa' not in f], [])
+
+    def test_commands_on_a_new_phone(self):
+        """Claude Code's own screen was never used there, so it would begin with questions."""
+        self.open('aaaaaaaa', FAKE_NEW='1'); self.see('● first answer'); self.type('/'); self.see(' /clear'); self.see(' /add-dir'); self.assertFalse(os.path.exists(self.home + '/.claude.json'))
 
     def test_commands_without_an_answer(self):
-        """Claude does not tell them, or cannot start: what is known anyway is there."""
+        """Claude cannot start: then it does not tell them either. You can still write."""
         room = self.room(); room.write, room.w, room.h = lambda t: None, 48, 30
-        with unittest.mock.patch.dict(os.environ, PATH=self.work): room.put('/'); room.paint()
-        self.assertIn('/add-dir', room.shown[0][0][0]); self.assertIsNone(room.teller); room.key('\r'); self.assertEqual(room.text, '/add-dir ')
+        with unittest.mock.patch.dict(os.environ, PATH=self.work): room.put('/'); room.paint(); self.until(lambda: not room.teller or room.listen_teller(), 'the end of it')
+        room.paint(); self.assertEqual([x[1] for x in room.found], ['/exit']); self.assertIn('/exit', ''.join(l for l, _ in room.shown[0]))
+
+    def test_command_that_claude_does_not_tell(self):
+        """It says that this one works only in its own screen. So that opens, but not for what you write in AndCode."""
+        p = self.andcode(A)
+        self.open('aaaaaaaa'); self.see('⇄ AndCode'); self.type('/hidden now\r'); self.see('BEGINS WITH /hidden now'); self.type('/exit\r'); self.see('CTRL+F')
+        self.type('/background\r'); self.see("● /background isn't available"); p.write('/hidden'); self.see("● /hidden isn't available"); time.sleep(3); self.assertIn('CTRL+F', self.screen())
 
     def test_clear_starts_a_new_chat(self):
         """The same Claude goes on with it, so AndCode and the tab do too."""
@@ -630,7 +642,7 @@ class OneChat(Phone):
         with open(self.dir + '/andcode-0') as h: self.assertEqual(json.loads(h.read().split('\n')[-2]), {'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'c1ea' + A[4:]})
 
     def test_commands_in_andcodes_terminal(self):
-        self.terminal('aaaaaaaa'); self.type('/\r'); s = self.see('Type one of them'); self.assertIn('/my-skill  Something', s); self.assertNotIn('/workflows', s); self.type('/comp\r'); self.see('/compact  Free up'); self.type('/resume\r'); self.see('works only in')
+        self.terminal('aaaaaaaa'); self.type('/\r'); s = self.see('Type one of them'); self.assertIn('/my-skill  Something', s); self.assertNotIn('/workflows', s); self.until(lambda: os.path.exists(self.home + '/.config/andchat/commands.json'), 'the whole list'); time.sleep(1); self.type('/comp\r'); self.see('/compact  Free up'); self.type('/resume\r'); self.see('works only in')
         self.type('/compact\r'); self.see('● Answer to /compact'); self.assertEqual(self.saved().count('"text":"/'), 1); self.type('/exit\r'); self.see('LEFT 0')
 
     def test_only_the_chat_stays_behind(self):

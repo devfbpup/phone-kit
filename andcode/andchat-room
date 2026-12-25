@@ -18,6 +18,7 @@ shows it and passes on what you type, see open_door().
   andchat-room ID [--full | --new | --all]     the tab (starting with Claude Code's own screen, or as a new chat; --all shows
                                                the whole chat in AndCode's Terminal, not only the end)
   andchat-room hook start | prompt | ask       called by andchat-hook, inside AndCode's Claude process
+  andchat-room commands FOLDER                 prints what "/" can show, for the tab
 """
 import os, signal
 if __name__ == '__main__': signal.signal(signal.SIGINT, lambda *_: os._exit(130))  # Ctrl+C while this is still starting
@@ -277,49 +278,12 @@ class Chat:
 
 # ---- the commands that start with "/" ----
 
-# What works only in Claude Code's own screen, or is better there. Claude tells all the others, see Room.load().
-OWN = dict(l.split(': ') for l in '''\
-add-dir: Add a working directory
-branch: Create a branch of the current conversation at this point
-btw: Ask a side question without interrupting Claude
-cd: Move this session to a new working directory
-changelog: View release notes
-config: Change settings
-copy: Copy the last response to clipboard (/copy 2 for the one before)
-diff: Show uncommitted changes
-exit: Go back to your chats
-export: Export this session to a file or clipboard
-fast: Toggle fast mode
-feedback: Send feedback to Anthropic or report a bug
-fork: Copy this conversation into a new background session and keep working here
-help: Show help and available commands
-hooks: View hook configurations for tool events
-ide: Manage IDE integrations and show status
-keybindings: Open your keyboard shortcuts file
-login: Switch Anthropic accounts
-logout: Sign out from your Anthropic account
-mcp: Manage MCP servers
-memory: Edit CLAUDE.md files and memory settings
-mobile: Show QR code to download the Claude mobile app
-permissions: Manage allow and deny tool permission rules
-plan: Turn on plan mode or view the plan
-plugin: Manage Claude Code plugins
-powerup: Learn Claude Code features in short lessons
-radio: Listen to Claude FM lo-fi radio
-resume: Resume a previous session
-rewind: Restore earlier code, conversation, or both
-sandbox: Configure the sandbox for commands
-scroll-speed: Adjust mouse wheel scroll speed
-skills: List available skills
-status: Show version, account, model, MCP servers, and setup warnings
-statusline: Set up the status line
-stickers: Check Claude Code sticker availability
-subtask: Send a subagent off with your full context; its result comes back here
-tasks: View and manage this session's background work
-terminal-setup: Set up Shift+Enter for newlines
-theme: Change the theme
-tui: Set the terminal UI renderer (classic | fullscreen)
-workflows: Browse running and completed workflows'''.split('\n'))
+# Claude tells its commands, but not the ones that work only in its own screen. So that one starts once more, out of sight, and what
+# its list shows is read from there. Nothing here has to change when a new version of Claude Code has other commands.
+QUIET = '--settings', '{"disableAllHooks": true, "remoteControlAtStartup": false}', '--strict-mcp-config', '--mcp-config', '{"mcpServers": {}}'
+ROW = re.compile(r'^\s*❯?\s*/([\w:.-]+)(?: \([^)]*\))?\s{2,}(\S.*?)\s*$', re.M)
+BETTER = 'config', 'fast', 'mcp'  # Claude tells these too, but with nothing after them they are better in its own screen
+AWAY = 'background', 'bg'         # not here: they move the chat to where neither AndCode nor this program would find it
 Command = collections.namedtuple('Command', 'name also args about picks builtin own told', defaults=(True, False, False))  # picks: what can follow it, to choose from
 
 def learn(d):
@@ -335,16 +299,75 @@ def learn(d):
         out.append([name, c.get('aliases') or [], A.one(args), about, picks, bool(c.get('builtin'))])
     return out
 
-def every(told):
-    """All commands in the order of the list: those of Claude Code, then yours."""
+def every(told, look):
+    """All commands in the order of the list: those of Claude Code, then yours. look: what its own screen lists."""
     found = {c[0]: Command(*c, told=True) for c in told}
-    for name, about in OWN.items(): found[name] = found.get(name, Command(name, [], '', about, []))._replace(about=about, picks=[], own=True)
-    return sorted(found.values(), key=lambda c: (not c.builtin, c.name))
+    for name, about in look:
+        if name not in found: found[name] = Command(name, [], '', about, [], own=True)
+        elif name in BETTER: found[name] = found[name]._replace(about=about, picks=[], own=True)
+    found['exit'] = Command('exit', ['quit'], '', 'Go back to your chats', [])
+    return sorted((c for c in found.values() if c.name not in AWAY), key=lambda c: (not c.builtin, c.name))
 
 def state_of(folder):
     """This changes when Claude Code is updated, or when you add commands or skills."""
     claude = [d + '/claude' for d in os.environ['PATH'].split(':')]
     return [os.stat(f).st_mtime if os.path.exists(f) else 0 for f in claude + [f'{d}/{x}' for d in (A.CLAUDE, folder + '/.claude') for x in ('commands', 'skills', 'settings.json')]]
+
+
+def ask_claude(folder, env):
+    """What Claude tells, see learn(). It is asked for nothing else."""
+    what = ['claude', '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--session-id', A.NOBODY, *QUIET]
+    with subprocess.Popen(what, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={**env, 'CI': '1'}, cwd=folder) as p:
+        try:
+            p.stdin.write(b'{"type": "control_request", "request_id": "commands", "request": {"subtype": "initialize"}}\n')
+            p.stdin.flush()
+            return next((learn(json.loads(l)['response']['response']) for l in p.stdout if b'"control_response"' in l), [])
+        finally: p.terminate()
+
+def look_at_list(folder, env, new=False):
+    """What Claude Code's own screen lists when you type "/", as [name, description]. ENTER is never pressed there.
+    new: with settings of its own. On a phone where that screen was never used, it would begin with questions instead."""
+    import tempfile
+    env = {**{k: v for k, v in env.items() if k != 'CLAUDE_CODE_NO_FLICKER'}, 'CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN': '1', 'CLAUDE_CODE_SKIP_PROMPT_HISTORY': '1'}
+    with tempfile.TemporaryDirectory(dir=RUN) as d:
+        if new:
+            key = 'sk-ant-' + 'none' * 9  # not a real one, and at port 9 there is nobody: it cannot talk to anyone
+            env.update(CLAUDE_CONFIG_DIR=d, ANTHROPIC_API_KEY=key, ANTHROPIC_BASE_URL='http://127.0.0.1:9', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
+            with open(d + '/.claude.json', 'w') as h:
+                json.dump({'hasCompletedOnboarding': True, 'theme': 'dark', 'customApiKeyResponses': {'approved': [key[-20:]], 'rejected': []},
+                           'projects': {folder: {'hasTrustDialogAccepted': True, 'hasCompletedProjectOnboarding': True}}}, h)
+        def tmux(*args): return subprocess.run(['tmux', '-S', d + '/tmux', '-f', '/dev/null', *args], env=env, capture_output=True, text=True).stdout
+        typed, was, stop = False, None, time.time() + 20  # was: the screen, and later the rows, of the last look
+        try:
+            tmux('new-session', '-d', '-x', '400', '-y', '400', '-c', folder, 'claude', '--session-id', A.NOBODY, *QUIET)
+            while (screen := tmux('capture-pane', '-p')) and time.time() < stop:
+                if typed and (rows := ROW.findall(screen)):
+                    if rows == was: return [[name, A.one(about, 300)] for name, about in rows]
+                    was = rows
+                elif not typed and re.search('^❯', screen, re.M):
+                    tmux('send-keys', '-l', '/')
+                    typed = True
+                elif not typed and screen != was: was, stop = screen, time.time() + (4 if screen.strip() else 20)  # a question does not change
+                time.sleep(0.2)
+        finally: tmux('kill-server')
+    return []
+
+def tell_commands(folder):
+    """Runs in the background, see Room.load(): prints the commands as soon as it knows some, and keeps them in a file."""
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit())  # so that nothing is left behind, see "finally" above
+    file, state, told, look = A.CONF + '/commands.json', state_of(folder), [], []
+    try: told = ask_claude(folder, os.environ)
+    except (OSError, ValueError, LookupError, TypeError, AttributeError): pass
+    if not told: return
+    print(json.dumps([told, look]), flush=True)
+    for new in (False, True): look = look or look_at_list(folder, os.environ, new)
+    print(json.dumps([told, look]), flush=True)
+    try:
+        with open(file) as h: kept = json.load(h)
+    except (OSError, ValueError): kept = {}
+    kept = {folder: {'state': state, 'at': time.time(), 'commands': told, 'look': look}, **{k: x for k, x in list(kept.items())[:9] if k != folder}}
+    with open(f'{A.CONF}/commands.{os.getpid()}', 'w') as h: json.dump(kept, h)
+    os.replace(h.name, file)
 
 
 # ---- talking to Claude and to AndCode's chat screen ----
@@ -531,6 +554,7 @@ class Room:
         self.word, self.found, self.at, self.top, self.rows = '', [], 0, 0, 1  # the list of commands: for what, its lines, the marked one, the first one that shows
         self.picked = self.listed = 0               # since when is one of them filled in, and when was the list open the last time
         self.first = ''                             # the command for Claude Code's own screen when that opens, see open_full()
+        self.tried = ''                             # the command that was sent last, see follow()
         self.asks, self.answers = [], {}            # questions of Claude that wait for you
         self.asked, self.draft = 0, ''              # since when, and what you were typing when the question came
         self.wish = 0                               # since when should Claude Code's own screen open as soon as Claude is done?
@@ -766,6 +790,7 @@ class Room:
 
     def send(self, text):
         """What you typed goes to the Claude that answers in this chat."""
+        self.tried = text if text[0] == '/' else ''
         if self.app and self.app['pid'] != self.stale and not self.own:
             # AndCode shows it first and then the answer. While Claude writes, that has to wait, see follow().
             first = not self.busy and not self.sent and self.to_app(you_for_app(self.id, str(time.time()), text))
@@ -877,51 +902,34 @@ class Room:
     # -- the list of commands --
 
     def load(self):
-        """Get the commands. Claude needs some seconds to tell them, so they are kept in a file, and a new list comes in the
-        background when that one can be out of date."""
+        """Get the commands. That takes some seconds, so they are kept in a file, and new ones come in the background when those can be
+        out of date."""
         if self.teller or time.time() - self.loaded < 60: return
-        self.loaded, self.where = time.time(), self.folder()
-        self.state = state_of(self.where)
+        self.loaded, self.heard, folder = time.time(), b'', self.folder()
         try:
             with open(A.CONF + '/commands.json') as h: kept = json.load(h)
-            this = kept.get(self.where) or next(iter(kept.values()))  # in another folder it is nearly the same
-            self.commands = every(this['commands'])
-            if kept.get(self.where) and this['state'] == self.state and time.time() - this['at'] < 86400: return
+            this = kept.get(folder) or next(iter(kept.values()))  # in another folder it is nearly the same
+            self.commands = every(this['commands'], this['look'])
+            if kept.get(folder) and this['state'] == state_of(folder) and time.time() - this['at'] < (86400 if this['look'] else 3600): return
         except (OSError, ValueError, LookupError, TypeError, AttributeError, StopIteration): pass
-        what = ['claude', '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--session-id', A.NOBODY,
-                '--settings', '{"disableAllHooks": true}', '--strict-mcp-config', '--mcp-config', '{"mcpServers": {}}']
-        try:
-            self.teller, self.heard = subprocess.Popen(what, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env(CI='1'), cwd=self.where, start_new_session=True), b''
-            os.set_blocking(self.teller.stdout.fileno(), False)
-            self.teller.stdin.write(b'{"type": "control_request", "request_id": "commands", "request": {"subtype": "initialize"}}\n')
-            self.teller.stdin.flush()
-        except OSError: self.keep_commands([])
+        self.teller = subprocess.Popen([sys.executable, '-IS', os.path.abspath(__file__), 'commands', folder], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, env=self.env(), start_new_session=True)
+        os.set_blocking(self.teller.stdout.fileno(), False)
 
     def listen_teller(self):
-        """Claude tells its commands. It is asked for nothing else."""
-        try: data = self.teller.stdout.read()
-        except (OSError, ValueError): data = b''
-        self.heard += data or b''
-        for l in self.heard.split(b'\n')[:-1]:
-            if b'"control_response"' in l:
-                try: return self.keep_commands(learn(json.loads(l)['response']['response']))
-                except (ValueError, LookupError, TypeError, AttributeError): return self.keep_commands([])
-        if data == b'' or time.time() - self.loaded > 30: self.keep_commands([])
+        """New commands, see tell_commands()."""
+        data = self.teller.stdout.read()
+        *lines, self.heard = (self.heard + (data or b'')).split(b'\n')
+        if data == b'' or time.time() - self.loaded > 120:
+            self.teller.terminate()
+            self.teller.stdout.close()
+            self.teller = None
+            if not lines and not self.commands: lines = [b'[[], []]']
+        for l in lines:
+            self.commands = every(*json.loads(l))
+            if self.at in (-1, 0) and not self.top and not self.picked: self.word = ''  # show them at once, unless you are at work in the list
 
-    def keep_commands(self, commands):
-        teller, self.teller = self.teller, None
-        if teller: teller.terminate()
-        if not self.commands or commands: self.commands = every(commands)
-        if not self.found: self.word = ''  # you are waiting for the list
-        if not commands: return
-        try:
-            with open(A.CONF + '/commands.json') as h: kept = json.load(h)
-        except (OSError, ValueError): kept = {}
-        kept = {self.where: {'state': self.state, 'at': time.time(), 'commands': commands}, **{k: x for k, x in list(kept.items())[:9] if k != self.where}}
-        with open(f'{A.CONF}/commands.{os.getpid()}', 'w') as h: json.dump(kept, h)
-        os.replace(h.name, A.CONF + '/commands.json')
-
-    def command(self, name): return next((c for c in self.commands or every([]) if name.lower() in (c.name, *c.also)), None)
+    def command(self, name): return next((c for c in self.commands or every([], []) if name.lower() in (c.name, *c.also)), None)
 
     def find(self, t):
         """What fits to "/" and the letters after it: commands, or what can follow a command. As [(what to fill in, name, description)]."""
@@ -975,7 +983,7 @@ class Room:
             if self.at >= 0 and not self.picked: self.at = max(self.top, min(self.top + self.rows - 1, self.at))
         elif k == '\t': self.fill(max(0, self.at))
         elif k == '\r' and not self.complete(): self.fill(self.at)
-        elif k == '\033': self.word, self.found, self.picked = self.text, [], 0
+        elif k == '\033': self.word, self.found, self.picked, self.at = self.text, [], 0, -2
         else: return False
         return True
 
@@ -1080,6 +1088,9 @@ class Room:
         out, lines = [], []  # for this screen, for AndCode's
         for d in self.chat.news():
             if self.stale and patched(d): continue
+            if self.tried and (d.get('commandOutcome') or {}).get('kind') == 'unavailable_headless':  # it works only in Claude Code's own screen
+                first, self.tried = self.tried, ''
+                if not A.PLAIN and first[1:].split()[0] not in AWAY: self.wish, self.first = time.time(), first; continue
             items = self.chat.feed(d)
             mine = [x[1] for x in items if x[0] == 'you']  # Claude can get several messages as one
             here = [x for x in self.sent if any(same(x[0]) == same(m) or f'\n{x[0]}\n' in f'\n{m}\n' for m in mine)]
@@ -1125,7 +1136,7 @@ class Room:
             if self.bell in ready and os.read(self.bell, 99) and self.modes: self.resized()
             if self.door in ready: self.visitor()
             if self.own and self.own.stdout in ready: self.listen()
-            if self.teller and (self.teller.stdout in ready or time.time() - self.loaded > 30): self.listen_teller()
+            if self.teller and (self.teller.stdout in ready or time.time() - self.loaded > 120): self.listen_teller()
             self.asks = [x for x in self.asks if isinstance(x[0], str) or x[0] not in ready]  # it hung up: answered in AndCode
             if self.draft and not self.asks: self.text, self.draft = self.draft + self.text, ''; self.cur = len(self.text)
             if self.full:
@@ -1381,7 +1392,7 @@ class Room:
         if not data: return False
         if not plain: return self.keys(data)
         for l in self.decode(data).split('\n'):
-            if l.strip() == '/exit': return False
+            if l.strip() in ('/exit', '/quit'): return False
             if l.strip() and not self.print_commands(l.strip()): self.enter(l.strip())
 
     def keys(self, data, late=False):
@@ -1420,7 +1431,7 @@ class Room:
             self.text, self.cur, self.nth, self.hint = '', 0, 0, ''
             if not self.asks:
                 self.old.append(t)
-                if t.strip() == '/exit': return self.key('\x11')
+                if t.strip() in ('/exit', '/quit'): return self.key('\x11')
                 if self.own_only(t.strip()): return self.open_full(t.strip())
             self.enter(t.strip())
         elif k in ('\n', '\033\r', '\033\n'): self.put('\n')
@@ -1459,6 +1470,7 @@ class Room:
 
 def main(a):
     if a[:1] == ['hook']: return hook(a[1])
+    if a[:1] == ['commands']: return tell_commands(a[1])
     os.makedirs(A.CONF, exist_ok=True)
     room = Room(a[0], a[1] if len(a) > 1 else '')
     for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM): signal.signal(s, room.leave)
