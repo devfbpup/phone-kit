@@ -367,6 +367,13 @@ class Opening(Phone):
         self.open('aaaaaaaa'); self.see('FAKE claude'); two_taps(); self.outer('kill-server')  # Claude Code's own screen
         self.open('bbbbbbbb'); self.tap('Claude Code '); self.see('FAKE claude'); two_taps()
 
+    def test_taps_in_the_list_of_codex(self):
+        """Codex itself only knows keys there. A tap fills the command in, a swipe goes through the list."""
+        self.codex(X, ('user', 'codex chat')); self.env['FAKE_LIST'] = '1'
+        self.open(X[-8:]); self.see('› /model '); self.tap('/permissions'); s = self.see('› /permissions\n'); self.assertNotIn('/vim', s)
+        self.keys('C-u'); self.see('› /permissions  '); self.tap('/model '); self.see('› /model\n'); self.keys('C-u'); self.see('› /model  '); self.type('\033[<65;9;9M' * 3); self.see('› /vim'); self.type('\033[<64;9;9M'); self.see('› /permissions  ')
+        line = self.screen().split('\n').index('  /vim           what it does') + 2; self.type(f'\033[<0;30;{line}M\033[<0;30;{line}m'); self.see('› /vim\n'); self.tap('› /vim'); time.sleep(0.5); self.assertIn('› /vim\n', self.screen())
+
     def test_close_key(self):
         self.chat(A, 'you: a question')
         self.open(); self.see('You ›'); self.keys('Enter'); self.see('FAKE claude'); self.keys('C-q'); self.see('open'); time.sleep(0.5)

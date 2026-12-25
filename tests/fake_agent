@@ -68,6 +68,19 @@ def listed():
     print('/\r\n' + ''.join(f"{'❯' if not n else ' '} /{x:<20}About {x}\r\n" for n, x in enumerate(names)), end='', flush=True)
     time.sleep(99)
 
+def codex_list():
+    """Codex shows its list above the line where you type, and it only knows keys there."""
+    import re, tty
+    tty.setraw(0)
+    names, at, text = ['model', 'presets', 'permissions', 'vim'], 0, '/'
+    while True:
+        rows = ''.join(f"{'›' if n == at else ' '} /{x:<14}what it does\r\n{'':17}and more\r\n" for n, x in enumerate(names)) if text == '/' else ''
+        print(f'\033[2J\033[H{rows}────\r\n› {text}\r\n────', end='', flush=True)
+        for k in re.findall(r'\033\[[AB]|.', os.read(0, 99).decode(), re.S):
+            if k[0] == '\033': at = (at + (1 if k[-1] == 'B' else -1)) % len(names)
+            elif k == '\t': text = '/' + names[at]
+            elif k == '\x15': text = '/'
+
 def json_lines():
     global chat
     todo, busy, text, buf = [], 0, '', b''
@@ -138,5 +151,5 @@ def screen():
 for s in (signal.SIGTERM, signal.SIGHUP): signal.signal(s, lambda *_: leave(143))
 status(env.get('FAKE_STATUS', 'idle'))
 hook('SessionStart')
-json_lines() if lines else listed() if chat[:8] == '00000000' else screen()
+codex_list() if 'FAKE_LIST' in env else json_lines() if lines else listed() if chat[:8] == '00000000' else screen()
 leave(0)

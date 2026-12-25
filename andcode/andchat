@@ -511,6 +511,16 @@ def open_chat(c, new=False):
         if r.returncode: return ask(f'tmux could not open the chat: {r.stderr.strip()}')
     attach(tab, '' if new else c.title)
 
+COMMAND = '/[a-z][a-z0-9:_.-]*  '  # a line in Codex's list of commands. The marked one begins with ›.
+def tap_command(pane, y):
+    """You tapped this line of the screen while Codex shows its list of commands. It knows only keys there: go to that command and fill it in."""
+    lines = tmux('capture-pane', '-p', '-t', pane).stdout.split('\n')
+    rows = [n for n, l in enumerate(lines) if re.match('[› ] ' + COMMAND, l)]
+    here = next((k for k, n in enumerate(rows) if lines[n][0] == '›'), None)
+    k = sum(n <= y for n in rows) - 1  # a long description goes on in the next lines
+    if here is None or k < 0 or not lines[y].startswith(('› /', '  ')): return
+    tmux('send-keys', '-t', pane, *['Down'] * (k - here), *['Up'] * (here - k), 'Tab')
+
 def attach(tab, title):
     """Show a tab in this terminal, with a line on top that has a button back to the list."""
     does = ['set-option', '-s', 'terminal-features[90]', 'xterm*:RGB', ';']  # all colors, not only 256
@@ -518,7 +528,7 @@ def attach(tab, title):
         # @full: Claude Code's own screen was opened from the chat view of andchat-room, whose process number this is.
         bar = '#[range=left,bg=colour25,fg=colour231,bold] ‹ Chats #[norange,default] #{?@full,#[range=right#,bg=colour88#,fg=colour231#,bold] ✕ Claude Code #[norange#,default] ,}' \
               '#{?@title,#{@title},#{?#{==:#{pane_title},#{host}},New chat,#{pane_title}}}'
-        for k, v in {'@andchat': '1', '@title': title.replace('#', '##'), 'mouse': 'on', 'status': 'off' if os.path.exists(CONF + '/no-bar') else 'on',
+        for k, v in {'@andchat': '1', '@codex': '1' if tab[:5] == 'codex' else '', '@title': title.replace('#', '##'), 'mouse': 'on', 'status': 'off' if os.path.exists(CONF + '/no-bar') else 'on',
                      'status-position': 'top', 'status-interval': '0', 'status-style': 'bg=colour236,fg=colour250', 'status-format[0]': bar}.items():
             does += ['set-option', '-t', f'={tab}:', k, v, ';']
         does += ['bind-key', '-n', 'C-q', 'if-shell', '-F', '#{@andchat}', 'detach-client', 'send-keys C-q', ';',
@@ -529,13 +539,14 @@ def attach(tab, title):
         # While its list of commands is open, it sets keypad_cursor_flag. A swipe scrolls that list then, not the chat.
         tap = "run-shell -t = -C \"send-keys -t '#{pane_id}' -l '\033[<#{mouse_x};#{mouse_y};#{cursor_y}M'\""
         mine, listed = '#{&&:#{@view},#{||:#{keypad_cursor_flag},#{e|>=:#{mouse_y},#{cursor_y}}}}', '#{&&:#{@view},#{keypad_cursor_flag}}'  # the list or a button
+        codex = '#{&&:#{@codex},#{C/r:^› %s}}' % COMMAND  # its list of commands is open, see tap_command()
         def copy(what): return "select-pane -t = ; if-shell -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' { send-keys -M } { copy-mode -H ; send-keys -X select-%s ; run-shell -d 0.3 ; send-keys -X copy-pipe-and-cancel }" % what
         for key, when, then, other in (  # the last one is what tmux does anyway
-                ('MouseDown1Pane', '#{@view}', 'select-pane -t = ; ' + tap, 'select-pane -t = ; send-keys -M'),
+                ('MouseDown1Pane', '#{@view}', 'select-pane -t = ; ' + tap, f"if-shell -F -t = '{codex}' {{ run-shell -b -t = \"{ME} _tap '#{{pane_id}}' '#{{mouse_y}}'\" }} {{ select-pane -t = ; send-keys -M }}"),
                 ('SecondClick1Pane', '#{@view}', tap, 'send-keys -M'),  # quick taps count together, also in different places
                 ('DoubleClick1Pane', mine, '', copy('word')), ('TripleClick1Pane', mine, tap, copy('line')),
-                ('WheelUpPane', listed, "send-keys -t = -l '\033[<A'", "if-shell -F -t = '#{||:#{alternate_on},#{pane_in_mode},#{mouse_any_flag}}' { send-keys -M } { copy-mode -e }"),
-                ('WheelDownPane', listed, "send-keys -t = -l '\033[<B'", 'send-keys -M')):
+                ('WheelUpPane', listed, "send-keys -t = -l '\033[<A'", f"if-shell -F -t = '{codex}' {{ send-keys -t = Up }} {{ if-shell -F -t = '#{{||:#{{alternate_on}},#{{pane_in_mode}},#{{mouse_any_flag}}}}' {{ send-keys -M }} {{ copy-mode -e }} }}"),
+                ('WheelDownPane', listed, "send-keys -t = -l '\033[<B'", f"if-shell -F -t = '{codex}' {{ send-keys -t = Down }} {{ send-keys -M }}")):
             does += ['bind-key', '-n', key, 'if-shell', '-F', '-t', '=', when, then, other, ';']
         for keys, other in (('copy-mode', ''), ('copy-mode-vi', 'command-prompt -T search -p "(search down)" { send-keys -X search-forward -- "%%" }')):  # when you scrolled back
             does += ['bind-key', '-T', keys, '/', 'if-shell', '-F', '#{@view}', 'send-keys -X cancel ; send-keys /', other, ';']
@@ -577,6 +588,7 @@ def main(a):
     elif cmd == '_rows': sys.stdout.writelines(rows(text, int(os.environ.get('FZF_COLUMNS') or 80)))
     elif cmd == '_preview': preview(*rest)
     elif cmd == '_button': button()
+    elif cmd == '_tap': tap_command(rest[0], int(rest[1]))
     elif cmd == 'live' and not text: live('', everything)
     elif cmd in ('live', 'close'):
         c = find(text) or sys.exit('No such chat. See: andchat list')
