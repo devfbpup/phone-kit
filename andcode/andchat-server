@@ -9,6 +9,7 @@
 # Port already in use? Write for example  SSH=9024 WEB=9681  in ~/.config/andchat/ports and run setup.sh again.
 : "${HOME:=/root}"
 C=$HOME/.config/andchat; EVERY=${ANDCHAT_EVERY:-15}  # seconds between two looks (the tests do not want to wait that long)
+AGY=${ANDCHAT_AGY:-/workspace/.andchat/agy}; PATH=$PATH:/usr/local/bin
 ports() { SSH=8024 WEB=7681; [ ! -r "$C/ports" ] || . "$C/ports"; }
 
 # alive PID: false for a program that lost the PRoot it ran in. Pressing Stop in a chat ends only the PRoot around it: what ran
@@ -47,10 +48,23 @@ doors() {
   door web "$WEB" ttyd -i 127.0.0.1 -p "$WEB" -b "/$secret" -O -W -t fontSize=13 -t disableLeaveAlert=true /usr/local/bin/andchat
 }
 
+# tell_agy SECONDS: agy (Antigravity) runs in a Linux of its own, and there it has to start agy-door, which copies its chats for
+# andchat. AndCode writes that into agy's settings when it is asked to. SECONDS: how long to wait for that.
+tell_agy() {
+  [ -x "$AGY-door" ] || return
+  said=$(printf '%s\n' '{"id": 1, "method": "tools/call", "params": {"name": "mcp_server_add", "arguments": {"name": "andchat", "command": ["'"$AGY"'-door"], "agents": ["antigravity"]}}}' |
+    timeout "$1" andcode-settings-mcp.py 2>/dev/null) || return
+  case $said in *isError*|'') return 1;; esac
+}
+# There is a folder with copies as soon as agy has started that program. Until then this asks again each time, because you can
+# install agy at any moment.
+new_agy() { [ -d "$AGY" ] || tell_agy 95; }
+
 case "${1:-}" in
   stay)
     ! up stay andchat-stay || exit 0
     printf andchat-stay >/proc/$$/comm; echo $$ >"$C/stay.pid"
+    new_agy &
     while :; do doors; sleep "$EVERY"; done;;
   quiet)  # watch for as long as the Claude process ($CLAUDE_PID) lives, and say nothing
     pid=${CLAUDE_PID:-$PPID}
@@ -59,6 +73,7 @@ case "${1:-}" in
   watch)
     # The chat you work in is also the one you stop. So when another chat keeps watch too, let that one open the doors.
     pgrep -f 'andchat-server watch' >"$C/watchers"; [ "$(wc -l <"$C/watchers")" -lt 2 ] || sleep $((EVERY + 5))
+    up stay andchat-stay || new_agy &
     while kill -0 "$2" 2>/dev/null; do up stay andchat-stay || doors; sleep "$EVERY"; done
     exit 0;;
   restart) ports; for pid in $(pgrep -f "^dropbear .*:$SSH "; pgrep -f "^ttyd .* $WEB "); do end "$pid"; done;;
@@ -66,3 +81,4 @@ esac
 doors
 up ssh dropbear && echo "SSH: on (127.0.0.1:$SSH)" || echo "SSH: off, see $C/ssh.log"
 up web ttyd && echo "Browser: on (its secret address: andchat web)" || echo "Browser: off, see $C/web.log"
+[ ! -x "$AGY-door" ] || { tell_agy 20 && echo "agy (Antigravity): its chats show up after you write to it in AndCode" || echo "agy (Antigravity): AndCode did not answer. Try andchat-server again later, or update AndCode."; }

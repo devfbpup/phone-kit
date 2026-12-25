@@ -1,0 +1,403 @@
+#!/usr/bin/python3 -IS
+"""agy's chats for andchat, and the way back to agy.
+
+AndCode runs agy (Antigravity) in a Linux of its own, and andchat cannot look into that one. But agy starts its MCP servers in there,
+and this is one of them, without any tools. It copies what is said in agy's chats into the folder "agy" next to this file, in the
+form of Claude's chat files. Both Linuxes have that folder, and only AndCode can open it. So andchat shows these chats like all
+others, also while agy does not run.
+
+What you type in a terminal goes to AndCode's own agy: as a line in the pipe that it reads, just like AndCode does it. So one agy
+gets everything. AndCode's chat screen shows that live, but it keeps only what belongs to its own messages. So it gets the rest once
+more when you write there again, see pass_on().
+
+  agy-door                    agy starts this, see setup.sh
+  agy-door commands FOLDER    asks agy for its commands and prints them
+"""
+import fcntl, glob, json, os, re, select, signal, socket, sqlite3, stat, subprocess, sys, termios, threading, time, traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__)) + '/agy'
+DATA = os.path.expanduser('~/.gemini/antigravity-cli')
+AGY = os.getppid()
+FORM = 1  # another number here makes all copies new
+CHATS = {}  # for each chat how far it is copied, and what is open in it, see copy()
+SAID, LOST = [], []  # what you typed in a terminal: on its way to agy, and not taken by agy
+
+
+# ---- what agy writes down ----
+
+DB, ROW = {}, dict.fromkeys(('title', 'preview', 'status', 'last_modified_time', 'workspace_uris'), '')
+def rows():
+    """agy's list of its chats, as {ID: row}. It is read again only when it has changed."""
+    file = DATA + '/conversation_summaries.db'
+    try:
+        if DB.get('file') != os.stat(file).st_ino:
+            DB.update(file=os.stat(file).st_ino, db=sqlite3.connect(f'file:{file}?mode=ro', uri=True, timeout=1), version=None)
+            DB['db'].row_factory = sqlite3.Row
+        version = DB['db'].execute('pragma data_version').fetchone()[0]
+        if version != DB['version']: DB.update(version=version,
+            rows={r['conversation_id']: {**ROW, **{k: r[k] for k in r.keys() if r[k] is not None}} for r in DB['db'].execute('select * from conversation_summaries')})
+    except (OSError, sqlite3.Error): DB.pop('file', None)
+    return DB.get('rows', {})
+
+def yours(r):
+    """Did you start this chat? agy has more of them: for its subagents, and when AndCode asks it for a title."""
+    return not r.get('non_top_level') and not r.get('parent_conversation_id') and 'Reply with a title of at most' not in r['preview'][:40]
+
+def folder(r):
+    """The folder of a chat."""
+    try: return re.sub('(?:%[0-9A-F]{2})+', lambda m: bytes.fromhex(m[0].replace('%', '')).decode(), json.loads(r['workspace_uris'])[0].removeprefix('file://'))
+    except (ValueError, LookupError, TypeError): return ''
+
+def loaded():
+    """The chats that agy has in its memory. It keeps a file of each open."""
+    out = set()
+    for f in glob.glob(f'/proc/{AGY}/fd/*'):
+        try: m = re.search(r'/conversations/([0-9a-f-]{36})\.db', os.readlink(f))
+        except OSError: continue
+        if m: out.add(m[1])
+    return out
+
+def at_work():
+    """What agy is doing now, as {ID: 'busy' or 'waiting'}. waiting: it asked you something."""
+    found = {i: 'waiting' if r.get('has_waiting_steps') else 'busy' for i, r in rows().items() if r['status'] not in ('', 'CASCADE_RUN_STATUS_IDLE')}
+    here = loaded() if found else ()  # the list goes on saying that about a chat in which agy was cut off
+    return {i: x for i, x in found.items() if i in here}
+
+def log(start=None):
+    """The size of agy's log, or what it says from there on."""
+    try:
+        with open(os.open(f'/proc/{AGY}/fd/2', os.O_RDONLY | os.O_NONBLOCK), 'rb') as h:
+            if not stat.S_ISREG(os.fstat(h.fileno()).st_mode): return 0 if start is None else ''
+            size = h.seek(0, 2)
+            if start is None: return size
+            h.seek(max(start, size - (1 << 20)))
+            return h.read().decode('utf-8', 'replace')
+    except OSError: return 0 if start is None else ''
+
+
+# ---- the copies ----
+
+def same(t): return ' '.join(t.split())
+
+def step(name, args):
+    """A step of agy with the words that Claude has for the same, because that is what andchat knows."""
+    words = {'commandline': 'command', 'path': 'file_path'}
+    args = {words.get(k.lower(), k.lower()): v for k, v in (args or {}).items() if k not in ('toolSummary', 'WaitMsBeforeAsync')}
+    try:
+        if name == 'ask_question': return 'AskUserQuestion', {'questions': [{'question': q['question'], 'options': [{'label': str(o)} for o in q.get('options') or []], 'multiSelect': bool(q.get('is_multi_select'))} for q in args['questions']]}
+        if name == 'update_steps': return name, {'todos': [{'content': x['title'], 'status': 'completed' if x['status'] == 'done' else x['status']} for x in args['steps']]}
+    except (LookupError, TypeError, AttributeError): pass
+    return name, args
+
+def result(name, d):
+    """What came out of a step, without what agy writes around it. And if that was bad."""
+    if name == 'AskUserQuestion' and d.get('status') == 'CANCELED': return 'No answer here', False  # but maybe as a message, see push()
+    text = re.sub(r'\ACreated At: .*\n(Completed At: .*\n?)?', '', d.get('content') or '').replace('\r\n', '\n')
+    code = d.get('exit_code')
+    if code is not None: text = f'Exit code {code}\n' * bool(code) + text.partition('Command output:\n')[2]
+    elif name == 'read_file' and d.get('status') == 'DONE': text = text.split('\n')[0]  # else that is the whole file
+    return text if len(text) < 4000 else text[:2000] + '\n…\n' + text[-2000:], d.get('status') != 'DONE' or bool(code)
+
+def entry(i, who, parts, n, **more):
+    return {'type': who, 'uuid': f'{i}-{n}', 'sessionId': i, 'message': {'role': who, 'content': [{'type': 'text', 'text': parts}] if isinstance(parts, str) else parts}, **more}
+
+def convert(i, c, d, place):
+    """One line of agy's file as Claude would write it, or None. place: where it comes in the copy."""
+    kind, text, n, more = d.get('type'), d.get('content') or '', d.get('step_index'), {'timestamp': d.get('created_at'), 'cwd': c['cwd']}
+    if kind == 'USER_INPUT':
+        m = re.search(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', text, re.S)
+        if not m: return None
+        mine = next((x for x in SAID if x['id'] == i and same(x['text']) == same(m[1])), None)
+        if mine: SAID.remove(mine)
+        if not c['open']:  # else agy takes it along in what it is doing
+            going = c['missed'] and not c['missed'][-1][1]
+            if mine and not going: c['missed'].append([place, 0])
+            if not mine and going: c['missed'][-1][1] = place
+            c.update(app=not mine, log=LOG)
+        c.update(open=(m[1].split() or ['?'])[0][:20], calls=[], stop=0)
+        return entry(i, 'user', m[1] or '(a picture)', n, **more)
+    if kind == 'PLANNER_RESPONSE':
+        steps = [(f'{n}-{k}', *step(x.get('name') or '', x.get('args'))) for k, x in enumerate(d.get('tool_calls') or [])]
+        c['calls'] += [[key, name] for key, name, _ in steps]
+        if not steps: c['open'] = ''  # this is the answer
+        parts = [{'type': 'text', 'text': text}] * bool(text.strip()) + [{'type': 'tool_use', 'id': key, 'name': name, 'input': args} for key, name, args in steps]
+        return entry(i, 'assistant', parts, n, **more) if parts else None
+    if kind == 'CHECKPOINT':
+        if c['open'] == '/compact': c['open'] = ''
+        return {'type': 'system', 'subtype': 'compact_boundary', 'uuid': f'{i}-{n}'}
+    if c['calls'] and d.get('source') == 'MODEL':
+        key, name = c['calls'].pop(0)
+        text, bad = result(name, d)
+        return entry(i, 'user', [{'type': 'tool_result', 'tool_use_id': key, 'content': text, 'is_error': bad}], n, **more)
+
+def trouble(c):
+    """Why agy could not answer: from its log, since the last message in this chat."""
+    found = re.findall(r'\] agent executor error: (?:generating and executing: )?(.+)', log(c['log']))
+    return found[-1][:400] if found else ''
+
+def ended(i, c):
+    """agy is done with this chat, but there was no answer. Say why."""
+    n, asked = f'end-{time.time()}', c['open']
+    c.update(open='', calls=[])
+    if c['stop']: return entry(i, 'user', '[Request interrupted by user]', n)
+    if why := trouble(c): return entry(i, 'assistant', 'agy: ' + why, n, isApiErrorMessage=True)
+    if asked[0] == '/': return only_in_app(i, asked)
+    return entry(i, 'assistant', "agy stopped without an answer. AndCode's chat screen can tell more.", n, isApiErrorMessage=True)
+
+def only_in_app(i, command):
+    return {'type': 'system', 'subtype': 'local_command', 'uuid': f'{i}-{time.time()}', 'content': f"<local-command-stdout>agy shows the answer to {command} only on AndCode's chat screen.</local-command-stdout>"}
+
+def line(x): return json.dumps(x, ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'replace') + b'\n'
+
+def add(i, c, data):
+    """Write this at the end of the copy."""
+    with open(f'{HERE}/{i}.jsonl', 'ab') as h:
+        h.truncate(c['to'])  # there is more in it only when this program was cut off
+        h.write(data)
+    c['to'] += len(data)
+
+def source(i): return next(filter(os.path.exists, (f'{DATA}/brain/{i}/.system_generated/logs/transcript{x}.jsonl' for x in ('_full', ''))), None)
+
+def fresh():
+    """What is known about a chat. from, to: up to where it is copied, in agy's file and in the copy. open: what agy is at work on.
+    calls: its steps without a result. app: did you ask that in AndCode? missed: the parts that AndCode's chat screen does not have.
+    stop: when you stopped it. log: where agy's log was before that. time: when agy's list said that it had changed."""
+    return {'from': 0, 'to': 0, 'open': '', 'calls': [], 'app': True, 'missed': [], 'stop': 0, 'log': 0, 'title': '', 'cwd': '', 'time': ''}
+
+def copy(i, r, c, work):
+    """What agy added to a chat since the last time."""
+    if not (f := source(i)): return
+    with open(f, 'rb') as h:
+        changed, size = os.fstat(h.fileno()).st_mtime, os.fstat(h.fileno()).st_size
+        if size < c['from']: c.update(fresh())
+        h.seek(c['from'])
+        data = h.read()
+    data, out, c['cwd'] = data[:data.rfind(b'\n') + 1], b'', folder(r)
+    for l in data.split(b'\n'):
+        try: x = convert(i, c, json.loads(l), c['to'] + len(out)) if l else None
+        except (ValueError, TypeError, AttributeError): continue
+        if x: out += line(x)
+    c['from'] += len(data)
+    now = time.time()
+    if c['open'] and i not in work and (now - changed > 5 or c['stop'] and now - c['stop'] > 1 or trouble(c)): out += line(ended(i, c))
+    if out or c['title'] != r['title']:
+        c['title'] = r['title']
+        add(i, c, out + (line({'type': 'custom-title', 'customTitle': r['title'], 'sessionId': i}) if r['title'] else b''))  # andchat looks for it near the end
+        os.utime(f'{HERE}/{i}.jsonl', (changed, changed))
+    if c['missed'] and c['missed'][-1][1] and c['app'] and c['open']:  # you write in AndCode again, and agy is at work on that
+        pass_on(i, c['missed'])
+        c['missed'] = []
+
+LOG = 0  # how long agy's log was the last time
+def sync():
+    """Bring the copies up to date, the newest chats first. True when there was no time for all of them."""
+    global LOG
+    stop, work, size, changed, new = time.time() + 0.7, at_work(), log(), False, {i: r for i, r in rows().items() if yours(r)}
+    for i, r in sorted(new.items(), key=lambda x: str(x[1]['last_modified_time']), reverse=True):
+        c = CHATS.setdefault(i, fresh())
+        if c['time'] == r['last_modified_time'] and not c['open'] and not c['missed'] and i not in work and not any(m['id'] == i for m in SAID): continue
+        if more := time.time() > stop: break
+        was = json.dumps(c)
+        copy(i, r, c, work)
+        c['time'] = r['last_modified_time']
+        changed = changed or json.dumps(c) != was
+    else: more = False
+    for i in set(CHATS) - set(new) if new else ():  # you deleted it
+        del CHATS[i]
+        if os.path.exists(f'{HERE}/{i}.jsonl'): os.unlink(f'{HERE}/{i}.jsonl')
+    if changed: keep()
+    LOG = size
+    push(work)
+    return more
+
+def keep():
+    with open(HERE + '/state.new', 'w') as h: json.dump({'form': FORM, 'chats': CHATS}, h)
+    os.replace(HERE + '/state.new', HERE + '/state.json')
+
+def remember():
+    """Go on where the last one of these programs ended."""
+    try:
+        with open(HERE + '/state.json') as h: kept = json.load(h)
+        if kept['form'] == FORM: return CHATS.update({i: {**fresh(), **c} for i, c in kept['chats'].items()})
+    except (OSError, ValueError, LookupError): pass
+    for f in glob.glob(HERE + '/*.jsonl'): os.unlink(f)
+
+
+# ---- talking to agy and to AndCode's chat screen ----
+
+def pipe(file, d, alone=False):
+    """Write a line into a pipe. alone: it must not end up in the middle of one that agy writes, so wait until the pipe stays empty."""
+    data, stop, quiet = json.dumps(d).encode() + b'\n', time.time() + 5, 0 if alone else 3
+    fd = os.open(file, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode): raise OSError('not a pipe')
+        while quiet < 3 and time.time() < stop:
+            quiet = 0 if any(fcntl.ioctl(fd, termios.FIONREAD, b'\0' * 4)) else quiet + 1
+            time.sleep(0.02)
+        while data:
+            try: data = data[os.write(fd, data):]
+            except BlockingIOError:
+                if time.time() > stop: raise
+                time.sleep(0.02)
+    finally: os.close(fd)
+
+def to_agy(method, n=0, **what):
+    """The same lines that AndCode writes. n: the number for the answer. That one goes to AndCode, which has not asked and skips it."""
+    pipe(f'/proc/{AGY}/fd/0', {'jsonrpc': '2.0', **({'id': (1 << 61) + int(time.time() * 1000)} if n else {}), 'method': method, 'params': what})
+
+def tell(i, text):
+    """Show something on AndCode's chat screen, as a part of an answer. agy's own output is its log there, so the pipe that AndCode
+    reads is found at the PRoot around it."""
+    def link(f):
+        try: return os.readlink(f)
+        except OSError: return ''
+    with open(f'/proc/{AGY}/status') as h: around = re.search(r'TracerPid:\s*(\d+)', h.read())[1]
+    has = {link(f) for f in glob.glob(f'/proc/{AGY}/fd/*')}
+    out = next((f for f in (f'/proc/{AGY}/fd/1', f'/proc/{around}/fd/1') if link(f)[:5] == 'pipe:' and link(f) in has), None)
+    if out: pipe(out, {'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': i, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': text}}}}, True)
+
+def you(text): return '> 💬 **You, in the terminal:** ' + text.replace('\n', '\n> ') + '\n\n'
+
+def pass_on(i, parts):
+    """What was said in the terminal, for AndCode's chat screen. It becomes a part of the answer that agy is writing there, and stays."""
+    lines = []
+    with open(f'{HERE}/{i}.jsonl', 'rb') as h:
+        for start, end in parts:
+            h.seek(start)
+            lines += [json.loads(l) for l in h.read(end - start).split(b'\n') if l]
+    text = ''.join(you(p['text']) if d['type'] == 'user' else p['text'] + '\n\n' for d in lines for p in d.get('message', {}).get('content', []) if p['type'] == 'text')
+    try: tell(i, '💻 *In the terminal, since you last wrote here:*\n\n' + (text if len(text) < 9000 else '…' + text[-9000:]) + '---\n\n')
+    except OSError: pass
+
+def push(work):
+    """Bring what you typed on its way to agy. It has arrived when agy has written it down, see convert()."""
+    now, here = time.time(), loaded() if SAID else ()
+    for m in SAID[:]:
+        i, c = m['id'], CHATS.setdefault(m['id'], fresh())
+        if m['sent']:
+            if i in work: m['sent'] = now  # agy reads it after this step
+            if now - m['sent'] < (6 if m['text'][0] == '/' else 10): continue  # that takes it a moment, not seconds
+            SAID.remove(m)
+            if m['text'][0] == '/': add(i, c, line(entry(i, 'user', m['text'], f'said-{now}')) + line(only_in_app(i, m['text'].split()[0])))
+            elif m['tries'] < 2: SAID.append({**m, 'sent': 0})
+            else: LOST.append(m)
+        elif work.get(i) == 'waiting':  # agy does not take a message while it waits for an answer. So this is the answer, and the question ends.
+            if now - m['stopped'] > 3: m['stopped'], c['open'] = now, ''; to_agy('session/cancel', sessionId=i)
+        elif i in work and (m['stopped'] or now - c['stop'] < 9): pass  # nor while it is stopping
+        elif i not in here:
+            if not m['loading']: m['loading'] = now; to_agy('session/resume', 1, sessionId=i, cwd=c['cwd'] or os.getcwd(), mcpServers=[])
+            elif now - m['loading'] > 20: SAID.remove(m); LOST.append(m)
+        else:
+            try: m['tries'] or tell(i, you(m['text']))
+            except OSError: pass
+            to_agy('session/prompt', 1, sessionId=i, prompt=[{'type': 'text', 'text': m['text']}])
+            m.update(sent=now, tries=m['tries'] + 1)
+
+
+# ---- the commands that start with "/" ----
+
+def version(where):
+    """This changes when agy is updated, or when you add skills."""
+    home = os.path.expanduser('~')
+    return [os.stat(f).st_mtime if os.path.exists(f) else 0 for f in (f'/proc/{AGY}/exe', *(d + '/skills' for d in (home + '/.gemini/config', DATA, home + '/.agents', where + '/.agents')))]
+
+def commands(where):
+    """agy tells its commands only when a chat begins. So one begins here, in an agy of its own that ends right after that. Nothing is
+    said in it, so it stays out of the list of chats."""
+    with open(f"/proc/{os.environ['ANDCHAT_DOOR']}/cmdline") as h: found, agy = [], h.read().split('\0')[:-1]  # started just like AndCode's
+    p = subprocess.Popen(agy, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=where if os.path.isdir(where) else None)
+    signal.signal(signal.SIGALRM, lambda *_: p.kill())
+    signal.alarm(50)
+    def ask(n, method, **what):
+        p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': n, 'method': method, 'params': what}).encode() + b'\n')
+        p.stdin.flush()
+    try:
+        ask(1, 'initialize', protocolVersion=1, clientCapabilities={}, clientInfo={'name': 'andchat', 'version': '1'})
+        for l in p.stdout:
+            d = json.loads(l)
+            if d.get('id') == 1: ask(2, 'session/new', cwd=where, mcpServers=[])
+            if d.get('id') == 2 and 'error' in d: break  # for example when you are not signed in
+            new = (d.get('params') or {}).get('update') or {}
+            if new.get('sessionUpdate') == 'available_commands_update':
+                found = [[x['name'], [], (x.get('input') or {}).get('hint') or '', ' '.join((x.get('description') or '').split())[:300], [], True] for x in new['availableCommands']]
+                break
+    except (OSError, ValueError, LookupError): pass
+    finally: p.kill(); p.wait()
+    print(json.dumps({'commands': found}), flush=True)
+
+
+# ---- the door ----
+
+def visitor(s, q):
+    """andchat asks something. It always hears what agy is doing, and which of its messages agy did not take."""
+    i, r = q.get('id', ''), {'agy': AGY}
+    if i and not re.fullmatch('[0-9a-f-]{36}', i): return
+    if q['do'] == 'commands':
+        with open(f'/proc/{AGY}/environ') as h: env = dict(x.split('=', 1) for x in h.read().split('\0') if '=' in x)
+        return subprocess.Popen([sys.executable, '-IS', os.path.abspath(__file__), 'commands', q['cwd']], stdin=subprocess.DEVNULL, stdout=s, env={**env, 'ANDCHAT_DOOR': str(AGY)})  # it answers itself
+    if q['do'] == 'say': SAID.append({'id': i, 'text': q['text'], 'sent': 0, 'tries': 0, 'stopped': 0, 'loading': 0}); push(at_work())
+    if q['do'] == 'stop' and i in CHATS: CHATS[i]['stop'] = time.time(); to_agy('session/cancel', sessionId=i)
+    if q.get('cwd'): r['version'] = version(q['cwd'])
+    r['busy'] = {**{m['id']: 'busy' for m in SAID}, **at_work()}
+    r['lost'] = [m['text'] for m in LOST if m['id'] == i]
+    LOST[:] = [m for m in LOST if m['id'] != i]
+    s.sendall(json.dumps(r).encode() + b'\n')
+
+def mcp(d):
+    """For agy this is a server of tools, so it has to answer like one."""
+    if d.get('method') == 'initialize': r = {'protocolVersion': d['params'].get('protocolVersion'), 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'andchat', 'version': '1'}}
+    elif 'id' in d and 'method' in d: r = {'tools': []} if d['method'] == 'tools/list' else {}
+    else: return
+    os.write(1, json.dumps({'jsonrpc': '2.0', 'id': d['id'], 'result': r}).encode() + b'\n')
+
+def turn():
+    """agy can start this program more than once. Only one of them has the door open; the next one waits here until that one is gone."""
+    global LOCK
+    LOCK = open(HERE + '/lock', 'w')
+    fcntl.flock(LOCK, fcntl.LOCK_EX)
+    os.write(RING, b'!')
+
+def open_door():
+    global LOG
+    LOG = log()
+    remember()
+    s = socket.socket(socket.AF_UNIX)
+    if os.path.exists(HERE + '/door'): os.unlink(HERE + '/door')
+    s.bind(HERE + '/door')
+    s.listen(8)
+    return s
+
+def quiet():
+    """Is there nothing to do? Then it is enough to look at the chats of which AndCode has to get something, see pass_on()."""
+    return not SAID and all((f := source(i)) is None or os.path.getsize(f) == c['from'] for i, c in CHATS.items() if c['missed'])
+
+def main():
+    global RING
+    os.umask(0o077)
+    os.makedirs(HERE, exist_ok=True)
+    bell, RING = os.pipe()
+    with open(f'/proc/{AGY}/cmdline', 'rb') as h: chatty = b'acp' in h.read().split(b'\0')  # not the agy that AndCode asks for a title
+    if chatty and 'ANDCHAT_DOOR' not in os.environ: threading.Thread(target=turn, daemon=True).start()
+    door, heard, more, looked, born = None, b'', False, 0, os.stat(__file__).st_mtime
+    while True:
+        wait = None if not door else 0 if more else 0.3 if SAID else 0.5 if any(c['missed'] for c in CHATS.values()) else 30
+        ready, s = select.select([0, bell] + [door] * bool(door), [], [], wait)[0], None
+        if 0 in ready and not (new := os.read(0, 65536)): os._exit(0)  # agy has ended
+        try:
+            if 0 in ready:
+                *lines, heard = (heard + new).split(b'\n')
+                for l in lines: l.strip() and mcp(json.loads(l))
+            if bell in ready: os.read(bell, 9); door = open_door()
+            if not door: continue
+            if os.stat(__file__).st_mtime != born and not SAID and not heard: os.execv(sys.executable, [sys.executable, '-IS', os.path.abspath(__file__)])  # andchat was updated
+            if door in ready: s = door.accept()[0]
+            elif not more and time.time() - looked < 30 and quiet(): continue
+            looked, more = time.time(), sync()
+            if s: s.settimeout(2); visitor(s, json.loads(s.makefile().readline()))
+        except Exception:
+            file = HERE + '/door.log'
+            with open(file, 'a' if os.path.exists(file) and os.path.getsize(file) < 100000 else 'w') as h: traceback.print_exc(file=h)
+            more = False
+        finally: s and s.close()
+
+if __name__ == '__main__': commands(sys.argv[2]) if sys.argv[1:2] == ['commands'] else main()

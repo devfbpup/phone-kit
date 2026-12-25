@@ -1,0 +1,122 @@
+#!/usr/bin/python3 -IS
+"""Stand-in for agy (Antigravity) in the tests, the way AndCode runs it: "agy acp --stdio", one process for all chats. Like the real
+one it writes down its chats and a list of them, starts its MCP servers, and takes no message while a question of it waits."""
+import json, os, select, sqlite3, subprocess, sys, time, uuid
+
+env, home = os.environ, os.environ['HOME'] + '/.gemini'
+data, chats, later, helpers = home + '/antigravity-cli', {}, [], []
+for d in ('conversations', 'log'): os.makedirs(f'{data}/{d}', exist_ok=True)
+os.dup2(os.open(f'{data}/log/acp-server-{os.getpid()}.log', os.O_CREAT | os.O_WRONLY | os.O_APPEND), 2)
+db = sqlite3.connect(data + '/conversation_summaries.db', isolation_level=None)
+db.execute('pragma journal_mode=wal')
+db.execute("""create table if not exists conversation_summaries (conversation_id text primary key, title text default '', preview text default '', last_modified_time datetime,
+              workspace_uris text, status text default '', parent_conversation_id text default '', has_waiting_steps numeric default 0, non_top_level numeric default 0)""")
+
+def send(**d): os.write(1, (json.dumps({'jsonrpc': '2.0', **d}) + '\n').encode())
+def update(i, kind, **more): send(method='session/update', params={'sessionId': i, 'update': {'sessionUpdate': kind, **more}})
+def chunk(i, text): update(i, 'agent_message_chunk', content={'type': 'text', 'text': text})
+def saved(i, full='_full'): return f'{data}/brain/{i}/.system_generated/logs/transcript{full}.jsonl'
+
+def note(i, kind, source='MODEL', **more):
+    """A new line in the chat. The short version of the file does not have all of the text."""
+    d = {'step_index': chats[i]['n'], 'source': source, 'type': kind, 'status': 'DONE', 'created_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), **more}
+    chats[i]['n'] += 1
+    with open(saved(i), 'a') as h: h.write(json.dumps(d) + '\n')
+    with open(saved(i, ''), 'a') as h: h.write(json.dumps({**d, 'content': 'short'}) + '\n')
+
+def status(i, word, waiting=0): later.append((time.time() + 0.5, lambda: db.execute('update conversation_summaries set status = ?, has_waiting_steps = ?, last_modified_time = ? where conversation_id = ?',
+                                                                                  ('CASCADE_RUN_STATUS_' + word, waiting, stamp(), i))))
+def stamp(): return time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime()) + f'.{time.time_ns() % 10 ** 9:09}+00:00'
+
+def load(i):
+    """A chat that is in memory has its file open."""
+    n = 0
+    if os.path.exists(saved(i)):
+        with open(saved(i)) as h: n = len(h.readlines())
+    chats[i] = {'n': n, 'busy': 0, 'text': '', 'step': False, 'waiting': False, 'stopping': 0, 'asked': [], 'todo': [], 'file': open(f'{data}/conversations/{i}.db', 'a')}
+    os.makedirs(os.path.dirname(saved(i)), exist_ok=True)
+
+def start(i, text):
+    c = chats[i]
+    if text == '/usage': chunk(i, 'You have used 3%'); return done(i)  # nothing of that is in the chat
+    note(i, 'USER_INPUT', 'USER_EXPLICIT', content=f'<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: now\n</ADDITIONAL_METADATA>')
+    c.update(text=text, busy=time.time() + 0.6, step=text.startswith('work'), waiting=text == 'ask')
+    if not c['step'] and not c['waiting']: return
+    c['busy'] = time.time() + (float(text[5:] or 1) if c['step'] else 99)
+    name, args = ('run_command', {'CommandLine': 'sleep ' + text[5:], 'WaitMsBeforeAsync': 5000, 'toolSummary': 'a step'}) if c['step'] else \
+        ('ask_question', {'questions': [{'question': 'Which color?', 'options': ['Red', 'Blue'], 'is_multi_select': False}]})
+    note(i, 'PLANNER_RESPONSE', tool_calls=[{'name': name, 'args': args}])
+    if c['waiting']: send(id='1', method='elicitation/create', params={'sessionId': i, 'message': 'The agent has a question.'})
+
+def done(i, why='end_turn'):
+    for n in chats[i]['asked']: send(id=n, result={'stopReason': why})
+    chats[i].update(busy=0, step=False, waiting=False, asked=[])
+    status(i, 'IDLE')
+
+def result(i, text, **more): note(i, 'GENERIC', content=f'Created At: now\nCompleted At: now\n{text}', **more)
+
+def work(i):
+    """Its step or its answer is finished."""
+    c = chats[i]
+    if c['step']: result(i, 'Command exited with code 0.\n\nCommand output:\nworked\r\n', exit_code=0)
+    if c['todo']: todo, c['todo'] = c['todo'], []; [start(i, t) for t in todo]; return  # what came meanwhile
+    if c['text'] == 'fail':  # that is only in the log and on AndCode's screen
+        os.write(2, b'I1225 01:02:03.1  7 other.go:1] fine\nE1225 01:02:03.4  7 errorreport.go:271] agent executor error: generating and executing: Error 429, Message: You have reached your limit.\n')
+        chunk(i, '\n⚠ agent executor error: generating and executing: Error 429'); return done(i)
+    if c['text'] == '/compact': note(i, 'CHECKPOINT', 'SYSTEM', content='# Resuming from a compaction')
+    else: note(i, 'PLANNER_RESPONSE', content='Answer to ' + c['text']); chunk(i, 'Answer to ' + c['text'])
+    done(i)
+
+def cancel(i):
+    c = chats[i]
+    if not c['busy']: return
+    if c['step'] or c['waiting']: result(i, 'Step was canceled', status='CANCELED')
+    c.update(stopping=time.time() + 0.6, todo=[])
+    done(i, 'cancelled')
+
+def servers():
+    """The MCP servers in its settings. The real one starts them with the first message, too."""
+    try:
+        with open(home + '/config/mcp_config.json') as h: found = json.load(h)['mcpServers'].values()
+    except OSError: return
+    for x in found:
+        p = subprocess.Popen([x['command'], *x.get('args', [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        helpers.append(p)
+        p.stdin.write(b'{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "x"}}\n{"jsonrpc": "2.0", "method": "notifications/initialized"}\n{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}\n')
+        p.stdin.flush()
+        with open(home + '/helpers', 'a') as h: h.write(p.stdout.readline().decode() + p.stdout.readline().decode())
+
+def hear(d):
+    n, what, q = d.get('id'), d.get('method'), d.get('params', {})
+    i = q.get('sessionId')
+    if what == 'initialize': send(id=n, result={'protocolVersion': 1})
+    elif what == 'session/new':
+        i = str(uuid.uuid4()); load(i)
+        db.execute('insert into conversation_summaries (conversation_id, last_modified_time, workspace_uris) values (?, ?, ?)', (i, stamp(), json.dumps(['file://' + q['cwd']])))
+        send(id=n, result={'sessionId': i})
+        names = ['compact', 'goal', 'plan', 'my-skill'] if not os.path.exists(home + '/newer') else ['compact', 'brand-new']
+        later.append((time.time() + 0.2, lambda: update(i, 'available_commands_update', availableCommands=[{'name': x, 'description': f'About {x}', **({'input': {'hint': '<what>'}} if x == 'goal' else {})} for x in names])))
+    elif what == 'session/resume':
+        cancel(i) if i in chats else later.append((time.time() + 0.5, lambda: load(i)))
+        send(id=n, result={})
+    elif what == 'session/cancel' and i in chats: cancel(i)
+    elif what == 'session/prompt':
+        c, text = chats.get(i), q['prompt'][0]['text']
+        if not c or c['waiting'] or time.time() < c['stopping']: return send(id=n, error={'code': -32603, 'message': f"Can't add this prompt to session {i}"})
+        c['asked'].append(n)
+        if not helpers: servers()
+        if c['busy']: c['todo'].append(text); return
+        if not c['n']: db.execute('update conversation_summaries set preview = ?, non_top_level = ? where conversation_id = ?', (text, text.startswith('/plan Reply'), i))
+        start(i, text)
+        if c['busy']: status(i, 'RUNNING', int(c['waiting']))
+
+buf = b''
+while True:
+    if select.select([0], [], [], 0.05)[0]:
+        new = os.read(0, 65536)
+        if not new: break
+        *lines, buf = (buf + new).split(b'\n')
+        for l in lines: hear(json.loads(l))
+    for x in [x for x in later if x[0] <= time.time()]: later.remove(x); x[1]()
+    for i, c in chats.items():
+        if c['busy'] and not c['waiting'] and (time.time() > c['busy'] or c['step'] and os.path.exists(env['HOME'] + '/enough')): work(i)

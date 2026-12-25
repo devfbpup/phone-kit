@@ -16,8 +16,9 @@ class Phone(unittest.TestCase):
         self.home, self.work = self.dir + '/home', self.dir + '/work'
         for d in ('home', 'work', 'bin', 'tmux', 'home/.claude/projects/fake'): os.makedirs(f'{self.dir}/{d}')
         for n in ('claude', 'codex', 'opencode'): os.symlink(ROOT + '/tests/fake_agent', f'{self.dir}/bin/{n}')
+        os.symlink(ROOT + '/tests/fake_agy', self.dir + '/bin/agy')
         self.env = {'HOME': self.home, 'ANDCHAT_DIR': self.work, 'PATH': f'{self.dir}/bin:/usr/local/bin:/usr/bin:/bin', 'TMUX_TMPDIR': self.dir + '/tmux',
-                    'TERM': 'xterm-256color', 'LANG': 'C.UTF-8', 'SSH_CONNECTION': 'test', 'ANDCHAT_RUN': self.dir + '/run'}
+                    'TERM': 'xterm-256color', 'LANG': 'C.UTF-8', 'SSH_CONNECTION': 'test', 'ANDCHAT_RUN': self.dir + '/run', 'ANDCHAT_AGY': self.dir + '/agy'}
         self.agents = []
 
     def tearDown(self):
@@ -128,6 +129,13 @@ class Phone(unittest.TestCase):
         line, col = next((n, l.index(text)) for n, l in enumerate(self.see(text).split('\n'), 1) if text in l)
         time.sleep(0.2)
         self.type(''.join(f'\033[<0;{col + 2};{line}{end}' for end in 'Mm' * times))
+
+    def terminal(self, *args):
+        """A screen like AndCode's own Terminal, next to the other one."""
+        self.at = 't'
+        env, self.env = self.env, {k: v for k, v in self.env.items() if k != 'SSH_CONNECTION'}
+        self.open(*args, CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN='1'); self.env = env
+        self.see('Type a message')
 
     def tabs(self): return subprocess.run(['tmux', 'ls', '-F', '#{session_name}'], env=self.env, capture_output=True, text=True).stdout.split()
 
@@ -527,6 +535,18 @@ class OneChat(Phone):
         room.shown = [('', ((0, 9, str(n)),)) for n in (1, 2, 3)], (0, 0); room.above = 0
         for y, text in ((0, '1'), (2, '1, 3'), (0, '3'), (1, '3, 2')): room.tap(5, y, 0); self.assertEqual((room.text, room.cur), (text, len(text)))
 
+    def test_double_tap_on_an_answer(self):
+        """It answers one question. The next one comes up in the same place, and you have not read that one yet."""
+        room, got = self.room(), []
+        room.look, room.door, room.reply = lambda: None, 1, lambda i, r: got.append((i, r['behavior']))
+        def tap():
+            room.shown = room.asking(48), (0, 0)
+            room.tap(3, next(n for n, (l, _) in enumerate(room.shown[0]) if 'Yes' in l), 0)
+        room.text = 'half a message'; room.ask('r1', 'Bash', {'command': 'ls'}); room.ask('r2', 'Bash', {'command': 'rm -r x'})
+        tap(); self.assertEqual((got, room.text), ([], ''), 'it came up just now')
+        room.asked -= 1; tap(); tap(); self.assertEqual(got, [('r1', 'allow')]); room.text = 'no'; room.key('\r'); self.assertEqual((got[1:], room.text), ([], 'no'))
+        room.asked -= 1; room.key('\r'); self.assertEqual(got[1:], [('r2', 'deny')]); room.door = None
+
     def test_typed_name_of_a_key(self):
         self.open('aaaaaaaa'); self.see('● first answer'); self.type('^F\r'); self.see('FAKE claude'); self.type('/exit\r'); self.see('CTRL+F'); self.type('ctrl + q\r'); self.see('LEFT 0'); self.assertNotIn('^F', self.saved())
 
@@ -718,13 +738,6 @@ class OneChat(Phone):
         self.open('aaaaaaaa', CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN='1'); self.see('live. Type a message'); self.type('hello\r'); self.see('● Answer to hello'); p.write('from andcode'); self.see('❯ from andcode')
         self.see('● Answer to from andcode'); self.keys('C-c'); self.see('LEFT'); self.assertEqual(self.tabs(), []); self.assertIsNone(p.poll())
 
-    def terminal(self, *args):
-        """A screen like AndCode's own Terminal, next to the other one."""
-        self.at = 't'
-        env, self.env = self.env, {k: v for k, v in self.env.items() if k != 'SSH_CONNECTION'}
-        self.open(*args, CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN='1'); self.env = env
-        self.see('Type a message')
-
     def test_termux_first_then_andcodes_terminal(self):
         """Two windows on one chat. The second one comes and goes, and the first one goes on taking care of the chat."""
         p = self.andcode(A)
@@ -824,6 +837,121 @@ runpy.run_path({ROOT + '/andcode/andchat-room'!r}, run_name='__main__')"""
                     self.assertLessEqual(room.size(plain), w, (item[0], w, plain)); self.assertNotRegex(plain, '[\x00-\x1f]')
 
 
+class Agy(Phone):
+    """Chats with agy, which has a Linux of its own. Here that is only another place, but nothing of it is read except by agy-door."""
+    def setUp(self):
+        super().setUp()
+        os.makedirs(self.home + '/.gemini/config')
+        shutil.copy(ROOT + '/andcode/agy-door', self.dir)  # not deeper in there: the path of a socket has a length limit, and PRoot makes it longer
+        with open(self.home + '/.gemini/config/mcp_config.json', 'w') as h: json.dump({'mcpServers': {'andchat': {'command': self.dir + '/agy-door'}}}, h)
+
+    def agy(self):
+        """AndCode's agy. p.new(text) and p.write(chat, text) is you in AndCode, p.shown(chat) is what you see there."""
+        out = open(f'{self.dir}/agy-{len(self.agents)}', 'w+')
+        self.addCleanup(out.close)
+        passes = subprocess.Popen(['cat'], stdin=subprocess.PIPE, stdout=out)
+        p = subprocess.Popen([self.dir + '/bin/agy', 'acp', '--stdio'], stdin=subprocess.PIPE, stdout=passes.stdin, cwd=self.work, env=self.env)
+        passes.stdin.close()
+        self.agents.append(p)
+        self.addCleanup(passes.wait)
+        p.n = 0
+        def said():
+            with open(out.name) as h: return [json.loads(l) for l in h if l.endswith('\n')]
+        def ask(method, wait=True, **params):
+            p.n += 1
+            p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': p.n, 'method': method, 'params': params}).encode() + b'\n'); p.stdin.flush()
+            return wait and self.until(lambda: next((d for d in said() if d.get('id') == p.n and 'method' not in d), None), 'the answer to ' + method)
+        def write(i, text): ask('session/prompt', False, sessionId=i, prompt=[{'type': 'text', 'text': text}])
+        def start(text):
+            i = ask('session/new', cwd=self.work, mcpServers=[])['result']['sessionId']; write(i, text)
+            return i
+        def shown(i): return [d['params']['update']['content']['text'] for d in said() if d.get('method') == 'session/update' and d['params']['sessionId'] == i and 'content' in d['params']['update']]
+        p.ask, p.write, p.new, p.shown = ask, write, start, shown
+        return p
+
+    def row(self, i, **what):
+        with sqlite3.connect(self.home + '/.gemini/antigravity-cli/conversation_summaries.db') as db:
+            for k, v in what.items(): db.execute(f"update conversation_summaries set {k} = ?, last_modified_time = '2099-01-01 00:00:00+00:00' where conversation_id = ?", (v, i))
+        db.close()
+
+    def listed(self, text): return self.until(lambda: text in (out := self.cmd('list').stdout) and out, text)
+
+    def test_list_search_and_preview(self):
+        p = self.agy(); i = p.new('first question')
+        s = self.listed('first question'); self.assertRegex(s, f'{i[-8:]}  just now    agy       first question')
+        p.new('/plan Reply with a title of at most 6 words for a chat'); p.write(i, 'work 60'); s = self.listed('[working in AndCode]'); self.assertEqual(s.count('  agy  '), 1, s)
+        self.assertIn('first question', self.cmd('Answer to first').stdout); self.assertIn('Answer to first question', self.cmd('_preview', i).stdout)
+        self.row(i, title='A better name'); self.listed('A better name')
+        with open(self.home + '/.gemini/helpers') as h: self.assertEqual([list(json.loads(l)['result']) for l in h], [['protocolVersion', 'capabilities', 'serverInfo'], ['tools']])
+        p.kill(); p.wait(); self.until(lambda: not self.running('agy-door'), 'the helper to end too')
+        s = self.cmd('list').stdout; self.assertIn('A better name', s); self.assertNotIn('[', s)  # its list still says that it works
+        self.assertIn('Answer to first question', self.cmd('_preview', i).stdout)
+        p = self.agy(); j = p.new('second question'); self.listed('second question')
+        with sqlite3.connect(self.home + '/.gemini/antigravity-cli/conversation_summaries.db') as db: db.execute('delete from conversation_summaries where conversation_id = ?', (i,))
+        db.close()
+        self.until(lambda: 'A better name' not in self.cmd('list').stdout, 'the deleted chat to go'); self.assertIn('second question', self.cmd('list').stdout); self.assertTrue(j)
+
+    def running(self, name): return subprocess.run(['pgrep', '-f', f'{self.dir}.*{name}'], capture_output=True, text=True).stdout
+
+    def test_write_in_both_places(self):
+        p = self.agy(); i = p.new('first question'); self.listed('first question')
+        self.open(i); s = self.see('● Answer to first question'); self.assertIn('❯ first question', s); self.assertIn('⇄ AndCode', s); self.assertNotIn('Claude', s)
+        self.type('from the terminal\r'); self.see('● Answer to from the terminal')
+        self.until(lambda: p.shown(i)[-2:] == ['> 💬 **You, in the terminal:** from the terminal\n\n', 'Answer to from the terminal'], p.shown(i))
+        p.write(i, 'from andcode'); self.see('● Answer to from andcode')
+        self.assertIn('💻 *In the terminal, since you last wrote here:*\n\n> 💬 **You, in the terminal:** from the terminal\n\nAnswer to from the terminal\n\n---\n\n', p.shown(i))
+        n = len(p.shown(i)); p.write(i, 'and again'); self.see('● Answer to and again'); self.assertEqual(p.shown(i)[n:], ['Answer to and again'], 'only once')
+        p.write(i, 'work 60'); s = self.see('Running…'); self.assertIn('● run_command(sleep 60)', s); self.type('sent meanwhile\r'); self.see('❯ sent meanwhile'); time.sleep(1); open(self.home + '/enough', 'w').close()
+        s = self.see('● Answer to sent meanwhile'); self.assertIn('⎿  worked', s); self.assertEqual(s.count('❯ sent meanwhile'), 1)
+        self.keys('C-q'); self.see('LEFT 0'); self.assertEqual(self.tabs(), ['agy-' + i[-8:]]); self.assertIsNone(p.poll())
+
+    def test_stop_and_questions(self):
+        p = self.agy(); i = p.new('first question'); self.listed('first question'); self.open(i); self.see('● Answer to first'); self.assertNotIn('Stop', self.screen())
+        p.write(i, 'work 60'); self.see('Running…'); self.tap('Stop '); self.tap('Really stop?'); s = self.see('Stopped. What should agy do instead?'); self.assertIn('Step was canceled', s)
+        self.type('at once\r'); self.see('● Answer to at once')
+        p.write(i, 'work 50'); self.see('sleep 50'); m = self.module(); m.agy(do='stop', id=i); t = time.time(); m.agy(do='say', id=i, text='while it stops'); self.see('● Answer to while it stops'); self.assertLess(time.time() - t, 6, 'not only the second try')
+        p.write(i, 'ask'); s = self.see('? Which color?'); self.assertIn('needs you', self.cmd('list').stdout); time.sleep(0.8); self.tap(' Blue'); s = self.see('● Answer to Which color? Blue'); self.assertIn('● AskUserQuestion(Which color?)\n  ⎿  No answer here', s); self.gone('Tap an answer')
+        self.type('ask\r'); self.see('Tap an answer'); time.sleep(1); self.type('Green, please\r'); self.see('● Answer to Which color? Green, please')
+
+    def test_answers_that_are_not_in_the_chat(self):
+        p = self.agy(); i = p.new('first question'); self.listed('first question'); self.open(i); self.see('● Answer to first')
+        self.type('fail\r'); self.see('● agy: Error 429, Message: You have reached')
+        self.type('/usage\r'); self.see('❯ /usage'); s = self.see('agy shows the answer to /usage only on'); self.assertIn('You have used 3%', p.shown(i)); self.assertEqual(p.shown(i).count('You have used 3%'), 1)
+        self.type('/compact\r'); self.see('The chat was summarized'); time.sleep(6); self.assertNotIn('without an answer', self.screen())
+
+    def test_agy_is_not_there(self):
+        """It starts with your first message in AndCode. A chat that it did not load yet is loaded then."""
+        p = self.agy(); i = p.new('first question'); self.listed('first question'); self.until(lambda: 'Answer to first' in self.cmd('_preview', i).stdout, 'the copy')
+        p.kill(); p.wait(); self.open(i); s = self.see('● Answer to first'); self.assertNotIn('⇄', s)
+        self.type('hello\r'); s = self.see('agy does not run right now. It starts when'); self.assertIn('❯ hello', s)
+        p = self.agy(); j = p.new('another chat'); self.see('⇄ AndCode'); self.keys('Enter'); self.see('● Answer to hello'); self.assertEqual(p.shown(i)[-1], 'Answer to hello'); self.assertEqual(p.shown(j), ['Answer to another chat'])
+
+    def test_commands(self):
+        p = self.agy(); i = p.new('first question'); self.listed('first question'); self.open(i); self.see('● Answer to first')
+        self.type('/'); s = self.see('/my-skill'); [self.assertIn(x, s) for x in ('/compact', '/goal', '/exit', 'About plan')]; self.assertNotIn('/config', s)
+        self.type('go'); self.gone('/plan'); self.tap('/goal'); self.see('❯ /goal  <what>'); self.type('win\r'); self.see('● Answer to /goal win')
+        open(self.home + '/.gemini/newer', 'w').close(); os.makedirs(self.work + '/.agents/skills')  # agy has other ones now
+        self.type('/exit\r'); self.see('LEFT 0'); subprocess.run(['tmux', 'kill-server'], env=self.env); self.outer('kill-server')
+        self.open(i); self.see('● Answer to first'); self.type('/'); s = self.see('/brand-new'); self.assertNotIn('/plan', s)
+
+    def test_andcodes_terminal(self):
+        """The button there opens the chat used last. Here that one is open in a tab too, so there are two windows on it."""
+        p = self.agy(); i = p.new('first question'); self.listed('first question'); self.open(i); self.see('● Answer to first')
+        self.terminal('_button'); self.see('● Answer to first'); self.type('from the button\r'); self.see('● Answer to from the button'); self.at = 'o'; self.see('● Answer to from the button')
+        self.type('ask\r'); self.see('Tap an answer'); self.at = 't'; self.see('? Which color?'); time.sleep(0.8); self.type('2\r'); self.see('● Answer to Which color? Blue'); self.at = 'o'; self.see('● Answer to Which color? Blue'); self.gone('Tap an answer')
+        self.at = 't'; self.type('/\r'); self.see('/my-skill'); self.keys('C-c'); self.see('LEFT 0'); self.at = 'o'; self.type('go on\r'); self.see('● Answer to go on')
+        self.assertEqual([x for x in p.shown(i) if x.startswith('Answer')], [f'Answer to {x}' for x in ('first question', 'from the button', 'Which color? Blue', 'go on')])
+
+    def test_new_version_of_the_helper(self):
+        """After an update it goes on as the new one. agy does not notice."""
+        p = self.agy(); i = p.new('first question'); self.listed('first question')
+        with open(self.dir + '/new', 'w') as h, open(ROOT + '/andcode/agy-door') as old: h.write(old.read().replace("r['lost'] =", "r['newer'] = True; r['lost'] ="))
+        os.chmod(self.dir + '/new', 0o755); before = self.running('agy-door'); os.replace(self.dir + '/new', self.dir + '/agy-door')
+        m = self.module(); self.until(lambda: (m.agy(do='look') or {}).get('newer'), 'the new one'); self.assertEqual(self.running('agy-door'), before)
+        p.write(i, 'go on'); self.until(lambda: 'Answer to go on' in self.cmd('_preview', i).stdout, 'the answer')
+        self.assertFalse(os.path.exists(self.env['ANDCHAT_AGY'] + '/door.log'))
+
+
 def free_port():
     """Below the numbers that the system gives to outgoing connections: one of those could take the port away again."""
     while True:
@@ -893,6 +1021,25 @@ class Doors(Phone):
             r = self.server(); self.assertIn('SSH: on', r.stdout); self.assertIn('Browser: off', r.stdout); self.assertFalse(answers(self.web))
         with open(self.conf + '/web-secret', 'w') as h: h.write('made-up\n')
         r = self.server(); self.assertIn('Browser: on', r.stdout); self.assertNotIn('made-up', r.stdout)  # it is a secret
+
+    def test_agy_gets_its_helper(self):
+        """AndCode puts it into agy's settings when it is asked to. After agy has started it, that is only done again by hand."""
+        helper = self.dir + '/bin/andcode-settings-mcp.py'
+        def asked():
+            if not os.path.exists(self.dir + '/asked'): return []
+            with open(self.dir + '/asked') as h: return h.read().splitlines()
+        def answer(text):
+            with open(helper, 'w') as h: h.write(f"#!/bin/sh\ncat >>'{self.dir}/asked'\necho '{text}'\n")
+            os.chmod(helper, 0o755)
+        def stay():
+            p = subprocess.Popen([ROOT + '/andcode/andchat-server', 'stay'], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(1.5); p.kill(); p.wait()
+        answer('{"id": 1, "result": {}}'); self.assertNotIn('agy', self.server().stdout); self.assertEqual(asked(), [], 'not without the helper')
+        shutil.copy(ROOT + '/andcode/agy-door', self.dir)
+        self.assertIn('its chats show up', self.server().stdout); q = json.loads(asked()[0])['params']
+        self.assertEqual(q, {'name': 'mcp_server_add', 'arguments': {'name': 'andchat', 'command': [self.dir + '/agy-door'], 'agents': ['antigravity']}})
+        stay(); self.assertEqual(len(asked()), 2); os.mkdir(self.dir + '/agy'); stay(); self.assertEqual(len(asked()), 2)
+        answer('{"id": 1, "result": {"isError": true}}'); self.assertIn('did not answer', self.server().stdout); self.assertEqual(len(asked()), 3)
 
     def test_other_ports(self):
         """Also while the doors are open already. What keeps them open must not bring the old ports back."""

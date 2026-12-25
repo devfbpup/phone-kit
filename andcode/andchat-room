@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -IS
-"""One Claude chat in all places at once. This program runs in the chat's tmux tab; andchat starts it.
+"""One chat with Claude or agy in all places at once. This program runs in the chat's tmux tab; andchat starts it.
 
 AndCode keeps one Claude process per chat and sends it your messages through a pipe, one line each. This program joins in:
 it shows the chat file live, and what you type here goes into the same pipe. So one Claude gets everything, and AndCode's
@@ -15,8 +15,11 @@ AndCode everything that happens here.
 One program takes care of a chat: a tab, or AndCode's own Terminal when there is no tab. A second window on the same chat only
 shows it and passes on what you type, see open_door().
 
+agy (Antigravity) is simpler, see AgyRoom: AndCode has one process for all of its chats, and that one gets everything.
+
   andchat-room ID [--full | --new | --all]     the tab (starting with Claude Code's own screen, or as a new chat; --all shows
                                                the whole chat in AndCode's Terminal, not only the end)
+  andchat-room agy:ID [--all]                  the same for a chat of agy
   andchat-room hook start | prompt | ask       called by andchat-hook, inside AndCode's Claude process
   andchat-room commands FOLDER                 prints what "/" can show, for the tab
 """
@@ -145,6 +148,7 @@ def call(name, i):
     i = i if isinstance(i, dict) else {}
     what = next((str(i[k]) for k in ('command', 'file_path', 'notebook_path', 'path', 'url', 'query', 'pattern', 'skill', 'description', 'prompt') if i.get(k)), '')
     if 'pattern' in i and i['pattern'] != what: what = f"{i['pattern']} in {what}"
+    if not what and isinstance(i.get('questions'), list): what = ' '.join(str(q.get('question')) for q in i['questions'] if isinstance(q, dict))
     if not what: what = ', '.join(f'{k}: {v}' for k, v in i.items() if isinstance(v, (str, int, float)))
     return {'Edit': 'Update', 'NotebookEdit': 'Update', 'Grep': 'Search', 'Glob': 'Search', 'TodoWrite': 'Update Todos'}.get(name, name), A.clean(what)
 
@@ -208,8 +212,8 @@ def printed(text):
 SHOWN = re.compile(rb'"type":\s*"(?:user|assistant|system|queued_command)"')
 class Chat:
     """What the chat file says, as things to show. It is read again and again while it grows."""
-    def __init__(self, i):
-        self.id, self.path, self.pos, self.steps = i, '', 0, {}  # steps: what Claude is doing right now
+    def __init__(self, i, path='', name='Claude'):
+        self.id, self.path, self.name, self.pos, self.steps = i, path, name, 0, {}  # steps: what Claude is doing right now
 
     def found(self):
         if not self.path: self.path = next(iter(glob.glob(f'{A.CLAUDE}/projects/*/{self.id}.jsonl')), '')
@@ -269,7 +273,7 @@ class Chat:
                 if name: out.append(('step', name, i, c, bool(b.get('is_error')), d.get('toolUseResult')))
             elif what != 'text' or not text.strip(): continue
             elif kind == 'assistant': out.append(('error' if d.get('isApiErrorMessage') else 'claude', A.clean(text)))
-            elif text.startswith('[Request interrupted'): out.append(('end', 'Stopped. What should Claude do instead?')); self.steps.clear()
+            elif text.startswith('[Request interrupted'): out.append(('end', f'Stopped. What should {self.name} do instead?')); self.steps.clear()
             elif m := re.search('<summary>(.*?)</summary>', text, re.S) if '<task-notification>' in text else None: out.append(('note', A.one(m[1])))
             elif printed(text): out.append(('claude', printed(text)))
             elif said := A.typed(text): out.append(('you', said))
@@ -309,7 +313,8 @@ def every(told, look):
     return sorted((c for c in found.values() if c.name not in AWAY), key=lambda c: (not c.builtin, c.name))
 
 def state_of(folder):
-    """This changes when Claude Code is updated, or when you add commands or skills."""
+    """This changes when Claude Code is updated, or when you add commands or skills. folder: "agy:FOLDER" is about agy."""
+    if folder[:4] == 'agy:': return (A.agy(do='look', cwd=folder[4:]) or {}).get('version')
     claude = [d + '/claude' for d in os.environ['PATH'].split(':')]
     return [os.stat(f).st_mtime if os.path.exists(f) else 0 for f in claude + [f'{d}/{x}' for d in (A.CLAUDE, folder + '/.claude') for x in ('commands', 'skills', 'settings.json')]]
 
@@ -356,7 +361,9 @@ def tell_commands(folder):
     for s in (signal.SIGTERM, signal.SIGALRM): signal.signal(s, lambda *_: sys.exit())  # so that nothing is left behind, see "finally" above
     signal.alarm(100)
     file, state, told, look = A.CONF + '/commands.json', state_of(folder), [], []
-    try: told = ask_claude(folder, os.environ)
+    try:
+        if folder[:4] == 'agy:': told, look = (A.agy(60, do='commands', cwd=folder[4:]) or {}).get('commands'), [['exit', '']]  # it tells all of them
+        else: told = ask_claude(folder, os.environ)
     except (OSError, ValueError, LookupError, TypeError, AttributeError): pass
     if not told: return
     print(json.dumps([told, look]), flush=True)
@@ -536,6 +543,8 @@ def pass_question(i, d):
 # ---- the tab ----
 
 class Room:
+    name, waits = 'Claude', 'Waiting for your answer'
+
     def __init__(self, i, how=''):
         self.id, self.how, self.chat, self.items = i, how, Chat(i), collections.deque(maxlen=150)
         self.other = {}                             # what the program says that takes care of this chat, if this one does not
@@ -723,6 +732,8 @@ class Room:
         cwd = A.about(self.chat.path)[1] if self.chat.found() else ''
         return cwd if os.path.isdir(cwd) else os.getcwd()
 
+    def place(self): return self.folder()  # see state_of()
+
     def missed(self):
         """From here on AndCode's chat screen does not see what happens. It gets that later, see hook()."""
         if not self.chat.found() or os.path.exists(f'{MISSED}/{self.id}'): return
@@ -848,9 +859,12 @@ class Room:
 
     def put_asks(self, asks, answers):
         if (asks, answers) == (self.asks, self.answers): return
-        if asks and not self.asks: self.draft, self.text, self.cur, self.asked = self.text, '', 0, time.time()
+        if asks and not self.asks: self.draft, self.text, self.cur = self.text, '', 0
+        if asks[:1] != self.asks[:1]: self.asked = time.time()
         self.asks, self.answers = asks, answers
         if asks and A.PLAIN: print('\n'.join([''] + [l for l, _ in self.asking(self.w)]), flush=True)
+
+    def too_soon(self): return time.time() - self.asked < 0.7  # what you did was not for the question that came up just now
 
     def asking(self, w):
         """The question that waits for you, as lines for area()."""
@@ -873,6 +887,7 @@ class Room:
     def answer(self, text):
         ask, options, many = self.question()
         i, tool, what = self.asks[0]
+        self.asked = time.time()  # the next question comes to the same place, and a double tap must not answer that one too
         n = [int(x) for x in re.split('[, ]+', text) if x.isdecimal()] if re.fullmatch('[0-9]+([, ]+[0-9]+)*', text) else []
         pick = ', '.join(options[x - 1][0] for x in n) if n and all(0 < x <= len(options) for x in n) and (many or len(n) == 1) else text
         if tool == 'AskUserQuestion':
@@ -883,6 +898,10 @@ class Room:
         else: r = {'behavior': 'deny', 'message': 'The user said no.' if pick.lower() in ('no', 'n') else pick}
         self.asks.pop(0)
         self.answers = {}
+        self.reply(i, r)
+
+    def reply(self, i, r):
+        """Your answer to a question. i: who gets it, see ask()."""
         if not isinstance(i, str):
             try: i.sendall(json.dumps(r).encode() + b'\n')
             except OSError: pass
@@ -896,7 +915,8 @@ class Room:
             self.look()  # the other window on this chat can be gone since a moment, and AndCode can have started its Claude
             if self.door: return self.answer(text) if self.asks else self.send(text)
             if ask_room(self.id, {'do': 'say', 'text': text}, 20) is not None: break  # passed on
-        if not self.asks: self.sent.append((text, time.time(), True))
+        if self.asks: self.asked = time.time()
+        else: self.sent.append((text, time.time(), True))
         self.looked = 0
 
     # -- the list of commands --
@@ -905,10 +925,10 @@ class Room:
         """Get the commands. That takes some seconds, so they are kept in a file, and new ones come in the background when those can be
         out of date."""
         if self.teller or time.time() - self.loaded < 60: return
-        self.loaded, self.heard, folder = time.time(), b'', self.folder()
+        self.loaded, self.heard, folder = time.time(), b'', self.place()
         try:
             with open(A.CONF + '/commands.json') as h: kept = json.load(h)
-            this = kept.get(folder) or next(iter(kept.values()))  # in another folder it is nearly the same
+            this = kept.get(folder) or next(x for k, x in kept.items() if k[:4] == 'agy:' == folder[:4] or 'agy:' not in (k[:4], folder[:4]))  # in another folder it is nearly the same
             self.commands = every(this['commands'], this['look'])
             if kept.get(folder) and this['state'] == state_of(folder) and time.time() - this['at'] < (86400 if this['look'] else 3600): return
         except (OSError, ValueError, LookupError, TypeError, AttributeError, StopIteration): pass
@@ -1304,7 +1324,7 @@ class Room:
     def buttons(self, w):
         """The last lines: what you can do now, to tap or with the keys next to it. Stop comes last, so the others never move."""
         lines, x = [('', ())], 0
-        can = [('Claude Code', ' CTRL+F', '\x06', BUTTON), ('Chats', ' CTRL+Q', '\x11', BUTTON)]
+        can = [('Claude Code', ' CTRL+F', '\x06', BUTTON)] * (self.name == 'Claude') + [('Chats', ' CTRL+Q', '\x11', BUTTON)]
         if self.busy: can.append(('Stopping…' if self.stopped else 'Really stop?', '', '\033', STOP) if self.stopped or time.time() - self.esc < 5 else ('Stop', ' ESC ESC', '\033', STOP))
         for name, key, what, color in can:
             n = len(name) + len(key) + 4
@@ -1326,7 +1346,7 @@ class Room:
                 name, what = call(name, i)
                 what = ' '.join(what.split())
                 out += ['', f'{DIM}●{OFF} {BOLD}{cut(name, w - 2)}{OFF}' + (cut(f'({what})', w - 2 - size(name)) if size(name) < w - 12 else ''), f'  {DIM}⎿  Running… {took(now - int(since))}{OFF}']
-            if not self.asks: out += ['', f"{ORANGE}✻ {'Waiting for your answer' if self.busy == 'waiting' else 'Working'}…{OFF} {DIM}{took(now - int(self.since))}{OFF}"]
+            if not self.asks: out += ['', f"{ORANGE}✻ {self.waits if self.busy == 'waiting' else 'Working'}…{OFF} {DIM}{took(now - int(self.since))}{OFF}"]
         for t, *_ in self.sent: out.append(f"  {DIM}❯ {cut(' '.join(t.split()), w - 4)}{OFF}")
         out = [(l, ()) for l in out] + (self.asking(w) if self.asks else [])
         rows, (r, c) = self.box(w - 3, max(1, min(8, h // 3)))
@@ -1374,7 +1394,8 @@ class Room:
         row, lines = y - cursor + self.above, self.shown[0] if self.shown else ()
         for near in (0, 1, -1):  # a finger is not that exact, so the lines around a button count too, but not in a list
             for a, b, what in lines[row + near][1] if 0 <= row + near < len(lines) else ():
-                if not a <= x < b or near and (what.isdecimal() or what[0] == '/') or what.isdecimal() and not self.asks: continue  # it can be answered elsewhere just now
+                if not a <= x < b or near and (what.isdecimal() or what[0] == '/'): continue
+                if what.isdecimal() and (not self.asks or self.too_soon()): return  # it can be answered elsewhere just now
                 if what[0] == '/': return self.pick(int(what[1:]))
                 if not what.isdecimal(): return self.key(what)
                 if self.question()[2]:  # more than one is possible: tap it again to take it back
@@ -1428,7 +1449,7 @@ class Room:
         if k == '\r':
             if t[:c].endswith('\\'): self.text, self.cur = t[:c - 1] + '\n' + t[c:], c; return
             if m := re.fullmatch(r'(?:\^|ctrl *[+-]? *)([fq])', t.strip(), re.I): self.text, self.cur = '', 0; return self.key('\x06' if m[1] in 'fF' else '\x11')
-            if t.strip() in ('', '/') or self.asks and time.time() - self.asked < 0.7: return  # that Enter was not for this question
+            if t.strip() in ('', '/') or self.asks and self.too_soon(): return
             self.text, self.cur, self.nth, self.hint = '', 0, 0, ''
             if not self.asks:
                 self.old.append(t)
@@ -1459,8 +1480,8 @@ class Room:
             self.cur = len(self.text)
         elif k == '\x03':
             if t: self.text, self.cur = '', 0
-            else: self.say('To go back to your chats, tap Chats or press CTRL+Q. Claude keeps working.')
-        elif k == '\x04': self.say('To go back to your chats, tap Chats or press CTRL+Q. Claude keeps working.')
+            else: self.say(f'To go back to your chats, tap Chats or press CTRL+Q. {self.name} keeps working.')
+        elif k == '\x04': self.say(f'To go back to your chats, tap Chats or press CTRL+Q. {self.name} keeps working.')
         elif k == '\x0c': self.repaint()
         elif k == '\033' and self.busy:
             if time.time() - esc < 5: self.stop()
@@ -1469,11 +1490,51 @@ class Room:
         elif k == '\x11': A.tmux('detach-client')  # the one that was used last, so the one with your finger on it
 
 
+class AgyRoom(Room):
+    """A chat of agy. AndCode has one agy for all of them, in a Linux of its own. The program that sits next to it copies its chats to
+    where this one can read them, and passes on what you type, see agy-door. So nothing here has to be told to AndCode."""
+    name, waits = 'agy', 'Waiting for your answer in AndCode'
+
+    def __init__(self, i, how=''):
+        super().__init__(i, how)
+        self.chat = Chat(i, f'{A.AGY}/{i}.jsonl', self.name)
+        self.answered = ''  # the question that you answered last
+
+    def place(self): return 'agy:' + self.folder()
+
+    def look(self):
+        """What is agy doing? This also brings the chat file up to date."""
+        r, was = A.agy(do='look', id=self.id) or {}, self.busy
+        state, self.app = r.get('busy', {}).get(self.id), {'pid': r['agy']} if r else None
+        if r.get('lost'): self.give_back('agy did not take this.')
+        self.busy = state or ('busy' if self.sent and time.time() - self.sent[-1][1] < 3 else 0)
+        if self.busy and not was: self.since = time.time()
+        if was and not self.busy: self.finished, self.stopped = time.time(), False
+        asks = [(key, name, i) for key, (name, i, _) in self.chat.steps.items() if name == 'AskUserQuestion' and key != self.answered]
+        self.put_asks(asks[:1] if state == 'waiting' else [], self.answers)
+        self.looked = time.time() - (0.7 if self.busy else 0)
+
+    def enter(self, text):
+        if self.asks: return self.answer(text)
+        self.sent.append((text, time.time(), True))
+        if not A.agy(do='say', id=self.id, text=text): self.give_back('agy does not run right now. It starts when you write to it in AndCode.')
+        self.looked = 0
+
+    def reply(self, i, r):
+        """agy takes its answers only from AndCode. So this ends the question, and the answer goes along as a message."""
+        self.answered = i
+        self.enter('\n'.join(f'{q} {x}' for q, x in r['updatedInput']['answers'].items()))
+
+    def stop(self): self.stopped = bool(A.agy(do='stop', id=self.id))
+
+    def open_full(self, first=''): pass  # agy's own screen would not know what is said here
+
+
 def main(a):
     if a[:1] == ['hook']: return hook(a[1])
     if a[:1] == ['commands']: return tell_commands(a[1])
     os.makedirs(A.CONF, exist_ok=True)
-    room = Room(a[0], a[1] if len(a) > 1 else '')
+    room = (AgyRoom if a[0][:4] == 'agy:' else Room)(a[0].removeprefix('agy:'), a[1] if len(a) > 1 else '')
     for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM): signal.signal(s, room.leave)
     signal.signal(signal.SIGUSR2, room.go_back)  # not USR1: Android blocks that one in everything that an app starts
     try: room.run()

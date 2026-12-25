@@ -14,6 +14,7 @@ umask 077; mkdir -p "$C" "$HOME/.ssh" "$HOME/.claude" /etc/dropbear "$SHARE"
 put() { cp "$1" "$2.new"; chmod "$3" "$2.new"; mv "$2.new" "$2"; }
 for f in andchat andchat-room andchat-hook andchat-server; do put "$H/$f" "/usr/local/bin/$f" 755; done
 put "$H/terminal-button.sh" /etc/profile.d/zz-andchat.sh 644
+mkdir -p /workspace/.andchat; put "$H/agy-door" /workspace/.andchat/agy-door 755  # agy has a Linux of its own, but the same /workspace
 put "$H/../termux/andchat" "$SHARE/termux-andchat" 644  # Termux gets its newest version from here
 rm -f /usr/local/bin/andchat-list /usr/local/bin/andchat-live  # parts of the first version
 [ -e /usr/local/bin/mychat ] && ! grep -Eq 'andchat newest|Open the newest Claude' /usr/local/bin/mychat || put "$H/mychat" /usr/local/bin/mychat 755  # not over one of yours

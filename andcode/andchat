@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -IS
-"""andchat: your AndCode chats (Claude, Codex, OpenCode) full screen in any terminal app on this phone.
+"""andchat: your AndCode chats (Claude, Codex, OpenCode, agy) full screen in any terminal app on this phone.
 
   andchat               all chats: tap one to open it, or type to search everything said in them
   andchat WORDS         the same list, already searching
@@ -13,10 +13,10 @@
   andchat addkey KEY    let another SSH app in
   andchat update        get the newest version
 
-Claude chats are one chat everywhere: write here or in AndCode's chat screen, both show everything live.
+Chats with Claude and agy are one chat everywhere: write here or in AndCode's chat screen, both show everything live.
 In a chat: tap "‹ Chats" at the top to come back to the list. The chat keeps running.
-In a Claude chat: tap the colored buttons at the bottom, or press the keys next to them. CTRL+F means: tap CTRL, then F.
-  Stop          stops Claude (tap it twice)
+In a chat with Claude or agy: tap the colored buttons at the bottom, or press the keys next to them. CTRL+F means: tap CTRL, then F.
+  Stop          stops the agent (tap it twice)
   Claude Code   opens Claude Code's own screen with all of its menus. "✕ Claude Code" at the top closes it again.
   Chats         goes back to the list
 Type / to see all commands: tap one, then press ENTER. CTRL+J starts a new line.
@@ -30,6 +30,7 @@ HOME = os.environ.get('HOME') or '/root'
 CLAUDE = os.environ.get('CLAUDE_CONFIG_DIR') or HOME + '/.claude'
 CODEX = os.environ.get('CODEX_HOME') or HOME + '/.codex'
 OPENCODE = (os.environ.get('XDG_DATA_HOME') or HOME + '/.local/share') + '/opencode/opencode.db'
+AGY = os.environ.get('ANDCHAT_AGY') or '/workspace/.andchat/agy'  # copies of its chats, see agy-door
 CONF = HOME + '/.config/andchat'
 RUN = os.environ.get('ANDCHAT_RUN') or '/run/andchat'  # see andchat-room. Short on purpose: a socket's path has a length limit
 START = os.environ.get('ANDCHAT_DIR') or ('/workspace' if os.path.isdir('/workspace') else HOME)
@@ -151,9 +152,24 @@ def about(f):
         if m := re.findall(key + QUOTED, end): return json.loads(m[-1]) or title, cwd
     return title, cwd
 
+def agy(wait=5, **what):
+    """Ask the program that sits next to agy, see agy-door. It also brings the copies up to date then. None when agy does not run."""
+    if not os.path.exists(AGY + '/door'): return None
+    import socket
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(wait)
+        try:
+            s.connect(AGY + '/door')
+            s.sendall(json.dumps(what).encode() + b'\n')
+            return json.loads(s.makefile().readline())
+        except (OSError, ValueError): return None
+
+AT_WORK = {}  # what agy is doing, by chat ID
 def files():
     """Chat files as (time, tool, ID, file)."""
-    for tool, base, name in (('claude', CLAUDE + '/projects/*/*.jsonl', '/'), ('codex', CODEX + '/sessions/*/*/*/*.jsonl', '-')):
+    AT_WORK.clear()
+    AT_WORK.update((agy(do='look') or {}).get('busy', {}))
+    for tool, base, name in (('claude', CLAUDE + '/projects/*/*.jsonl', '/'), ('codex', CODEX + '/sessions/*/*/*/*.jsonl', '-'), ('agy', AGY + '/*.jsonl', '/')):
         for f in glob.glob(base):
             if m := re.search(f'{name}({UUID})\\.jsonl$', f):
                 try: yield os.path.getmtime(f), tool, m[1], f
@@ -271,7 +287,7 @@ def now():
 
 def state(c):
     """Color and words for what a chat is doing, empty when it is not open."""
-    p = now().claude.get(c.id)
+    p = now().claude.get(c.id) or c.id in AT_WORK and {'status': AT_WORK[c.id], 'app': True}
     if not p: return (GREEN, 'open') if tab_name(c.tool, c.id) in now().tabs else ('', '')
     color, word = {'busy': (YELLOW, 'working'), 'waiting': (PINK, 'needs you')}.get(p.get('status'), (GREEN, 'open'))
     return color, word + (' in AndCode' if p['app'] else '' if p['tab'] or tab_name('claude', c.id) in now().tabs else ' in another terminal')
@@ -352,6 +368,7 @@ def live(want='', everything=False):
                     if not sys.stdin.readline(): return None
                     print(f'{DIM}This is view only. Press Ctrl+C, then type andchat to write in a chat.{OFF}', flush=True)
                 tick += 1
+                if known[path][1] == 'agy': agy(do='look')
                 if want or tick % 5: continue
                 # A brand new chat is shown at once. An older one only after this chat was quiet for 10 s,
                 # so two chats working at the same time do not make the screen jump back and forth.
@@ -359,7 +376,7 @@ def live(want='', everything=False):
                 if other != path and (other not in known or t - os.path.getmtime(path) > 10): return other
     signal.signal(signal.SIGINT, signal.default_int_handler)  # Ctrl+C must work even if the caller ignores it
     try:
-        path = max((x for x in files() if want in ('', x[2])), default=['Nothing to watch yet. Live view shows Claude and Codex chats.'])[-1]
+        path = max((x for x in files() if want in ('', x[2])), default=['Nothing to watch yet. Live view shows chats with Claude, Codex and agy.'])[-1]
         if not os.path.exists(path): return print(path)
         while path := follow(path, {x[3]: x for x in files()}): print(f'\n{BOLD}═══ switched to another chat ═══{OFF}')
     except KeyboardInterrupt: print()
@@ -467,7 +484,7 @@ def born_in_app(c):
         return bool(m) and m[1] == b'sdk-cli'
     except OSError: return False
 
-def room(c, how=''): return [sys.executable, '-IS', os.path.abspath(__file__) + '-room', c.id] + [how] * bool(how)
+def room(c, how=''): return [sys.executable, '-IS', os.path.abspath(__file__) + '-room', 'agy:' * (c.tool == 'agy') + c.id] + [how] * bool(how)
 
 def run_here(cmd, cwd):
     """Run a program in this terminal. Ctrl+C is for that program: it takes a moment to end in good order."""
@@ -479,7 +496,8 @@ def button():
     """What AndCode's Terminal button shows: the chat used last. You can write in it too, when it is a shared one."""
     c = next(chats(), None)
     p = now().claude.get(c.id) if c else None
-    if c and c.tool == 'claude' and os.path.isdir(c.cwd) and (p['app'] or cared_for(c) if p else born_in_app(c)): run_here(room(c, '--all'), c.cwd)
+    if c and c.tool == 'agy': run_here(room(c, '--all'), START)
+    elif c and c.tool == 'claude' and os.path.isdir(c.cwd) and (p['app'] or cared_for(c) if p else born_in_app(c)): run_here(room(c, '--all'), c.cwd)
     else: live('', True)
 
 def open_chat(c, new=False):
@@ -494,10 +512,11 @@ def open_chat(c, new=False):
         if do == 'close' and not end(p): return ask('It could not be closed there. Try again in a moment.')
         if not do: return
         p = None
+    if c.tool == 'agy' and not os.path.isdir(c.cwd): c = c._replace(cwd=START)  # it can be one of its own Linux
     if not os.path.isdir(c.cwd): return ask(f'The folder of this chat is gone: {c.cwd}')
     run = {'codex': ['codex', 'resume', c.id, '--no-daemon'], 'opencode': ['opencode', '--session', c.id]}.get(c.tool)
-    if not run:  # a Claude chat: shared with AndCode's chat screen, or in Claude Code's own screen if it never was there
-        shared = p and p['app'] or born_in_app(c)
+    if not run:  # a chat that is shared with AndCode's chat screen, or a Claude chat in Claude Code's own screen if it never was there
+        shared = c.tool == 'agy' or p and p['app'] or born_in_app(c)
         run = room(c, '--new' if new else '' if shared else '--full')
     if PLAIN: return run_here(run, c.cwd)
     if tab not in now().tabs:
@@ -524,7 +543,7 @@ def tap_command(pane, y):
 def attach(tab, title):
     """Show a tab in this terminal, with a line on top that has a button back to the list."""
     does = ['set-option', '-s', 'terminal-features[90]', 'xterm*:RGB', ';']  # all colors, not only 256
-    if re.match('(chat|codex|opencode)-', tab):
+    if re.match('(chat|codex|opencode|agy)-', tab):
         # @full: Claude Code's own screen was opened from the chat view of andchat-room, whose process number this is.
         bar = '#[range=left,bg=colour25,fg=colour231,bold] ‹ Chats #[norange,default] #{?@full,#[range=right#,bg=colour88#,fg=colour231#,bold] ✕ Claude Code #[norange#,default] ,}' \
               '#{?@title,#{@title},#{?#{==:#{pane_title},#{host}},New chat,#{pane_title}}}'
