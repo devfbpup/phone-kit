@@ -931,7 +931,7 @@ class Agy(Phone):
         self.type('/'); s = self.see('/my-skill'); [self.assertIn(x, s) for x in ('/compact', '/goal', '/exit', 'About plan')]; self.assertNotIn('/config', s)
         self.type('go'); self.gone('/plan'); self.tap('/goal'); self.see('❯ /goal  <what>'); self.type('win\r'); self.see('● Answer to /goal win')
         open(self.home + '/.gemini/newer', 'w').close(); os.makedirs(self.work + '/.agents/skills')  # agy has other ones now
-        self.type('/exit\r'); self.see('LEFT 0'); subprocess.run(['tmux', 'kill-server'], env=self.env); self.outer('kill-server')
+        self.type('/exit\r'); self.see('LEFT 0'); subprocess.run(['tmux', '-S', f'{self.dir}/tmux/tmux-{os.getuid()}/default', 'kill-server']); self.outer('kill-server')
         self.open(i); self.see('● Answer to first'); self.type('/'); s = self.see('/brand-new'); self.assertNotIn('/plan', s)
 
     def test_andcodes_terminal(self):

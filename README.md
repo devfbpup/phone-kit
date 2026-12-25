@@ -109,6 +109,7 @@ Type these in AndCode's terminal:
 - `colab-kit/`: Google Colab from the command line, see its README.
 - `termux/extras/`: `mychat` and `claude-update-wifi`, only for a Termux that has Claude Code itself installed.
 - `tests/`: `python3 tests/test_andchat.py` in AndCode checks andchat with made-up chats. It does not touch yours.
+  `tests/real/` does it with the real agents, see its README.
 
 ## Not in here, on purpose
 Chats, notes, logins, SSH keys and the browser address. Each phone makes its own keys and address.
