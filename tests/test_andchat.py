@@ -672,7 +672,7 @@ class OneChat(Phone):
                 elif c in 'JK' and not private: rows[y] = rows[y][:x]; rows[y + 1:] = rows[y + 1:] if c == 'K' else []
         def repaint(): room.above, room.shown, room.tail, room.under = 0, None, [], 0; write('\033[2J'); room.paint(list(chat))
         room.write, room.repaint, room.loaded, known = write, repaint, time.time() + 999, [[f'job-{n:02}' + '-is-long' * (n % 5), [], '', 'About it ' * (n % 9), [], True] for n in range(40)]
-        room.commands = self.module('/andcode/andchat-room').every(known + [['effort', ['level'], '<low|high>', 'Level', [['low', ''], ['high', 'much']], True], ['compact', [], '[what]', 'Free up ' * 20, [], True]])
+        room.commands = self.module('/andcode/andchat-room').every(known + [['effort', ['level'], '<low|high>', 'Level', [['low', ''], ['high', 'much']], True], ['compact', [], '[what]', 'Free up ' * 20, [], True]], [['add-dir', 'Add a folder']])
         for seed in range(6):
             r, chat, room.text, room.hint, room.busy, room.asks = random.Random(seed), [], '', '', 0, []
             room.w, room.h = r.choice((30, 48, 56, 90)), h; repaint()
