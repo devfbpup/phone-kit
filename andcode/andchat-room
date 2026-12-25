@@ -1090,6 +1090,7 @@ class Room:
             if self.stale and patched(d): continue
             if self.tried and (d.get('commandOutcome') or {}).get('kind') == 'unavailable_headless':  # it works only in Claude Code's own screen
                 first, self.tried = self.tried, ''
+                self.sent = [x for x in self.sent if x[0] != first]
                 if not A.PLAIN and first[1:].split()[0] not in AWAY: self.wish, self.first = time.time(), first; continue
             items = self.chat.feed(d)
             mine = [x[1] for x in items if x[0] == 'you']  # Claude can get several messages as one
