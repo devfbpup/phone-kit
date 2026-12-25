@@ -313,7 +313,6 @@ def state_of(folder):
     claude = [d + '/claude' for d in os.environ['PATH'].split(':')]
     return [os.stat(f).st_mtime if os.path.exists(f) else 0 for f in claude + [f'{d}/{x}' for d in (A.CLAUDE, folder + '/.claude') for x in ('commands', 'skills', 'settings.json')]]
 
-
 def ask_claude(folder, env):
     """What Claude tells, see learn(). It is asked for nothing else."""
     what = ['claude', '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--session-id', A.NOBODY, *QUIET]
@@ -336,7 +335,7 @@ def look_at_list(folder, env, new=False):
             with open(d + '/.claude.json', 'w') as h:
                 json.dump({'hasCompletedOnboarding': True, 'theme': 'dark', 'customApiKeyResponses': {'approved': [key[-20:]], 'rejected': []},
                            'projects': {folder: {'hasTrustDialogAccepted': True, 'hasCompletedProjectOnboarding': True}}}, h)
-        def tmux(*args): return subprocess.run(['tmux', '-S', d + '/tmux', '-f', '/dev/null', *args], env=env, capture_output=True, text=True).stdout
+        def tmux(*args): return subprocess.run(['tmux', '-u', '-S', d + '/tmux', '-f', '/dev/null', *args], env=env, capture_output=True, text=True).stdout
         typed, was, stop = False, None, time.time() + 20  # was: the screen, and later the rows, of the last look
         try:
             tmux('new-session', '-d', '-x', '400', '-y', '400', '-c', folder, 'claude', '--session-id', A.NOBODY, *QUIET)
@@ -354,7 +353,8 @@ def look_at_list(folder, env, new=False):
 
 def tell_commands(folder):
     """Runs in the background, see Room.load(): prints the commands as soon as it knows some, and keeps them in a file."""
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit())  # so that nothing is left behind, see "finally" above
+    for s in (signal.SIGTERM, signal.SIGALRM): signal.signal(s, lambda *_: sys.exit())  # so that nothing is left behind, see "finally" above
+    signal.alarm(100)
     file, state, told, look = A.CONF + '/commands.json', state_of(folder), [], []
     try: told = ask_claude(folder, os.environ)
     except (OSError, ValueError, LookupError, TypeError, AttributeError): pass
