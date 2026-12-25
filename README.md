@@ -43,13 +43,15 @@ the other answer closes Claude.
   - **Claude Code** opens Claude Code's own screen, with all of its menus. While Claude is working, it opens as soon as Claude
     is done. AndCode keeps showing what happens. **✕ Claude Code** at the top closes it, and so does `/exit`.
   - When Claude asks you something, tap an answer.
-- **Commands:** type `/` in a Claude chat to see all commands of Claude Code, and your own. Type more letters to search, swipe
-  to scroll. A tap fills a command in; ENTER or a second tap runs it. `/model`, `/effort` and some others show what you can
-  choose.
-  - Commands that need Claude Code's own screen, like `/resume` or `/permissions`, open it.
+- **Commands:** type `/` to see all commands of the agent in this chat. The list comes from Claude, Codex or OpenCode itself: what
+  they add shows up, and what they remove is gone, without an update here. Type more letters to search, swipe to scroll. Tap a
+  command to fill it in, then press ENTER. (In an OpenCode chat a tap runs it at once.)
+  - In a Claude chat a second tap runs it too, and `/model`, `/effort` and some others show what you can choose. Commands that
+    need Claude Code's own screen, like `/resume` or `/permissions`, open it.
   - `/clear` starts a new chat right here, and in AndCode too while `⇄ AndCode` shows above the line where you type. The old
     chat stays in the list.
-  - The first `/` takes a few seconds, until Claude has told its commands. In Codex and OpenCode chats, `/` opens their own list.
+  - The first `/` in a Claude chat takes a few seconds. After that the list is there at once, and looks for news in the
+    background: once a day, and after an update or when you added a command or skill.
 - **"Bypass Permissions mode":** Claude Code asks about this once in its own screen, if AndCode lets Claude work without asking
   you. "Yes, I accept" (press ↓, then ENTER) opens the screen, "No, exit" goes back.
 - **New chats** that you start in the terminal begin with Claude Code's own screen.
